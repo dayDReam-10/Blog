@@ -1,0 +1,254 @@
+Title: Cyclic Redundancy Check 循环冗余校验和 I/O 重定向过检测手法
+DateTime: 2026.11.24 / 10:00
+Id: 20261124-crc
+Order: 17
+Status: Reverse Engineering
+Color: #ff5500
+Summary: CRC 过检测，展示手法
+---
+
+# Cyclic Redundancy Check 循环冗余校验
+
+## 算法介绍
+
+Cyclic Redundancy Check 是一种用于检测数据传输或存储中错误的算法，它通过对数据进行多项式除法运算，生成一个校验码（CRC码），并将其附加到数据末尾。在接收端，接收方使用相同的多项式对接收到的数据进行计算，并与附加的 CRC 码进行比较，以确定数据是否在传输过程中发生了错误
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+
+uint32_t crc32_table[256];
+
+void init_crc32_table() {
+    uint32_t poly = 0xEDB88320; // 标准 CRC-32 多项式 (Little-Endian 位反转形式)
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t crc = i;
+        for (uint32_t j = 0; j < 8; j++) {
+            if (crc & 1) {
+                crc = (crc >> 1) ^ poly;
+            } else {
+                crc >>= 1;
+            }
+        }
+        crc32_table[i] = crc;
+    }
+}
+
+uint32_t calc_crc32(const uint8_t *data, size_t length) {
+    uint32_t crc = 0xFFFFFFFF; // 寄存器初始值
+    
+    for (size_t i = 0; i < length; i++) {
+        // 核心查表计算逻辑：取低8位异或后查表，再与右移8位的结果异或
+        crc = crc32_table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+```
+
+平时可以根据表特征 (0x00000000, 0x77073096...) 来识别
+
+## APK 设计
+
+先使用 AS 写一个下沉到 Native 层的带 CRC 检测的 APK 
+
+```java
+package com.example.crc;
+
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Process;
+import androidx.appcompat.app.AppCompatActivity;
+
+public class MainActivity extends AppCompatActivity {
+
+    static { System.loadLibrary("crc"); }
+    public native boolean checkCrcOnce();
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+        new Handler(Looper.getMainLooper()).postDelayed(this::runCheck, 5000);
+    }
+
+    // 校验逻辑：独立成一个函数，干净利落
+    private void runCheck() {
+        if (!checkCrcOnce()) {
+            Process.killProcess(Process.myPid());
+            return;
+        }
+        new Handler(Looper.getMainLooper()).postDelayed(this::runCheck, 5000);
+    }
+}
+```
+
+```cpp
+#include <jni.h>
+#include <android/log.h>
+#include <dlfcn.h>
+#include <stdint.h>
+#include <string.h>
+
+#define LOG_TAG "Crc"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+// 定义一个结构体，存放校验所需的所有元数据
+struct CrcGuardInfo {
+    uint32_t text_offset;  // .text 段相对于 SO 基址的偏移
+    uint32_t text_size;    // .text 段的大小
+    uint32_t expected_crc; // 期望的 CRC 值
+};
+
+// 将结构体放入自定义段 .myguard，初始值为占位符
+__attribute__((section(".myguard"), used)) volatile CrcGuardInfo g_guard_info = {
+        0x11111111, // text_offset 占位符
+        0x22222222, // text_size 占位符
+        0xDEADBEEF  // expected_crc 占位符
+};
+
+static uint32_t crc_table[256];
+static bool is_table_init = false;
+
+static void init_crc_table() {
+    uint32_t poly = 0xEDB88320;
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t crc = i;
+        for (int j = 0; j < 8; j++) {
+            if (crc & 1) crc = (crc >> 1) ^ poly;
+            else crc >>= 1;
+        }
+        crc_table[i] = crc;
+    }
+    is_table_init = true;
+}
+
+uint32_t calc_crc32(const uint8_t *data, size_t length) {
+    if (!is_table_init) init_crc_table();
+    uint32_t crc = 0xFFFFFFFF;
+    for (size_t i = 0; i < length; i++) {
+        crc = crc_table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_example_crc_MainActivity_checkCrcOnce(JNIEnv* env, jobject) {
+    Dl_info info;
+    // 获取 SO 的加载基址
+    if (dladdr((void*)Java_com_example_crc_MainActivity_checkCrcOnce, &info) == 0) {
+        LOGE("[-] dladdr failed");
+        return JNI_FALSE;
+    }
+    uintptr_t base = (uintptr_t)info.dli_fbase;
+    uintptr_t text_start = base + g_guard_info.text_offset;
+    size_t text_size = g_guard_info.text_size;
+
+    if (text_size == 0 || text_size == 0x22222222) {
+        LOGE("[-] Invalid guard info, not patched!");
+        return JNI_FALSE;
+    }
+
+    // 计算并比对 CRC
+    uint32_t cur = calc_crc32((const uint8_t*)text_start, text_size);
+
+    if (cur != g_guard_info.expected_crc) {
+        LOGE("[!] Hack detected! Expected: 0x%08X, Actual: 0x%08X", g_guard_info.expected_crc, cur);
+        return JNI_FALSE;
+    }
+
+    LOGI("[+] safe: 0x%08X", cur);
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_crc_MainActivity_stringFromJNI(JNIEnv* env, jobject) {
+    return env->NewStringUTF("CRC Monitor Ready");
+}
+```
+
+我们采取随意给 CRC 个任意占位值，用 Py 脚本 patch 到 SO 的 .myguard 段中，来实现 CRC 硬编码。然后在运行时，Native 层会读取这个段中的信息，计算 .text 段的 CRC，并与期望值进行比较，从而检测是否被篡改
+
+测试一下 Frida Hook，看看能不能被检测到
+
+```javascript
+const m = Process.getModuleByName('libcrc.so');
+const a = m.findExportByName(
+  'Java_com_example_crc_MainActivity_checkCrcOnce'
+);
+
+if (a === null) {
+  throw new Error('CRC JNI export not found');
+}
+
+Interceptor.attach(a, {
+  onEnter() {
+    send({ kind: 'crc-hook-entered', address: a.toString() });
+  }
+});
+
+send({ kind: 'hook-installed', module: m.name, address: a.toString() });
+```
+
+进程确实退出了，说明 CRC 检测是有效的
+
+![Hook detected](assets/images/CRC/images/hook-detected.png)
+
+接下来介绍如何通过 I/O 重定向来绕过 CRC 检测
+
+## I/O 重定向过检测
+
+主要思路：正常游戏 .text 拷贝到自己申请的内存中，创建一个 maps 文件，再通过 hook 检测函数请求数据的点，重定向到自己的 maps
+
+我们这里的例子关键处就在于 dladdr 获取基址和大小，显然的，我们只需要简单的 hook dladdr 指向我们自己申请的内存地址和大小即可绕过 CRC 检测
+
+那么问题就来了，如何 copy 正常的 .text 到我们申请的内存中呢？其实很简单，直接在 hook dladdr 之前，先 mmap 一块内存，然后 memcpy 正常的 .text 到 mmap 的内存中即可
+
+enumerateSections() 是 Frida 的模块 API，用来列出一个已加载模块的 ELF section，可以使用它读取 libcrc.so 的 .text 信息
+
+```javascript
+const libdl = Process.getModuleByName('libdl.so');
+const libc = Process.getModuleByName('libc.so');
+
+const dladdr = libdl.findExportByName('dladdr');
+const mmap = new NativeFunction(
+  libc.findExportByName('mmap'),
+  'pointer',
+  ['pointer', 'ulong', 'int', 'int', 'int', 'long']
+);
+
+Process.attachModuleObserver({
+  onAdded(module) {
+    if (module.name !== 'libcrc.so') return;
+
+    const text = module.enumerateSections()
+      .find(section => section.name === '.text');
+    const guard = module.findSymbolByName('g_guard_info');
+    const check = module.findSymbolByName(
+      'Java_com_example_crc_MainActivity_checkCrcOnce'
+    );
+
+    const offset = guard.readU32();
+    const size = guard.add(4).readU32();
+
+    const mirror = mmap(ptr(0), offset + size, 3, 0x22, -1, 0);
+    Memory.copy(mirror.add(offset), text.address, size);
+
+    Interceptor.attach(dladdr, {
+      onEnter(args) {
+        this.hit = args[0].equals(check);
+        this.info = args[1];
+      },
+      onLeave(retval) {
+        if (this.hit && retval.toInt32() !== 0)
+          this.info.add(Process.pointerSize).writePointer(mirror);
+      }
+    });
+
+    send({ offset, size, mirror: mirror.toString() });
+  }
+});
+```
+
+执行完脚本后，hook 可以成功绕过 CRC 检测，进程不会被杀死
