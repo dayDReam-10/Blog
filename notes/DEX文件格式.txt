@@ -1,0 +1,620 @@
+Title: DEX文件格式
+DateTime: 2026.11.28 / 10:00
+Id: 20261128-dex
+Order: 18
+Status: Reverse Engineering
+Color: #ff5500
+Summary: DEX基础文件格式，好久之前的...一直忘了发
+---
+
+# DEX 文件格式学习与加载流程
+
+## 结构体布局
+
+### Header
+
+```c
+// Raw header_item.
+struct Header {
+  uint8_t  magic_[8];                      // 0x00  文件魔数，固定 "dex\n" + 版本号 "035/037/038/039/040/041" + 0x00
+  uint32_t checksum_;                      // 0x08  adler32 校验和，覆盖自 0x0C 起至文件尾的全部字节
+  uint8_t  signature_[kSha1DigestSize];    // 0x0C  SHA-1 摘要（20 字节），覆盖自 0x20 起至文件尾的全部字节
+  uint32_t file_size_;                     // 0x20  整个文件的字节总数
+  uint32_t header_size_;                   // 0x24  头部自身长度，即第一个数据区的起始偏移
+  uint32_t endian_tag_;                    // 0x28  字节序标记，0x12345678 表示小端
+  uint32_t link_size_;                     // 0x2C  动态链接段长度，未使用，恒 0
+  uint32_t link_off_;                      // 0x30  动态链接段偏移，未使用，恒 0
+  uint32_t map_off_;                       // 0x34  指向 map_list，即全文件各区的位置索引
+  uint32_t string_ids_size_;               // 0x38  string_ids 表的项数
+  uint32_t string_ids_off_;                // 0x3C  指向 string_ids 表，每项 4 字节，指向字符串数据
+  uint32_t type_ids_size_;                 // 0x40  type_ids 表的项数，上限 65535
+  uint32_t type_ids_off_;                  // 0x44  指向 type_ids 表，每项 4 字节，指向字符串下标
+  uint32_t proto_ids_size_;                // 0x48  proto_ids 表的项数，上限 65535
+  uint32_t proto_ids_off_;                 // 0x4C  指向 proto_ids 表，每项 12 字节，描述方法原型
+  uint32_t field_ids_size_;                // 0x50  field_ids 表的项数
+  uint32_t field_ids_off_;                 // 0x54  指向 field_ids 表，每项 8 字节，描述字段的类/类型/名字
+  uint32_t method_ids_size_;               // 0x58  method_ids 表的项数
+  uint32_t method_ids_off_;                // 0x5C  指向 method_ids 表，每项 8 字节，描述方法的类/原型/名字
+  uint32_t class_defs_size_;               // 0x60  class_defs 表的项数，即本文件定义的类总数
+  uint32_t class_defs_off_;                // 0x64  指向 class_defs 表，每项 32 字节，是每个类的定义入口
+  uint32_t data_size_;                     // 0x68  数据段的总字节数
+  uint32_t data_off_;                      // 0x6C  数据段的起始偏移，各变长结构都落在这个区间
+};
+```
+
+### string_ids 数组
+
+```c
+//数组类型
+struct StringId {
+  uint32_t string_data_off_;               // 0x00  指向 string_data_item（文件内绝对偏移），即该字符串的实际内容
+};
+```
+
+假设：
+
+```text
+string_ids_size_ = 3
+string_ids_off_  = 0x70
+```
+
+那 `string_ids` 数组就从 `0x70` 开始，3 个元素，每个 4 字节：
+
+```text
+0x70 :  03 01 00 00     →  0x103
+0x74 :  10 01 00 00     →  0x110
+0x78 :  15 00 00 00     →  0x015
+
+0x015 :  05 68 65 6C 6C 6F 00      "hello"
+0x103 :  03 61 62 63 00            "abc"
+0x110 :  02 64 65 00               "de"
+```
+
+假设要读第 1 个字符串
+
+第一步，算它在数组里的位置：`0x70 + 1 × 4 = 0x74`
+
+第二步，读那个格子的 4 字节：`10 01 00 00`，小端读出来是 `0x110`
+
+第三步，跳到 `0x110`
+
+第四步，在 `0x110` 处读一段：
+
+- 第一个字节 `02` → 这段有 2 个字
+- 跳过 `02`，读后面：`64 65` → `d` `e`
+- 遇到 `00` → 结束
+
+结果就是 `"de"`
+
+### type_ids 数组
+
+```c
+//数组类型
+struct TypeId {
+  uint32_t descriptor_idx_;                // 0x00  指向 string_ids 数组的下标（不是偏移），内容是类型描述符
+};
+```
+
+假设：
+
+```text
+type_ids_size_   = 3
+type_ids_off_    = 0x208
+```
+
+那 `type_ids` 数组就从 `0x208` 开始，3 个元素，每个 4 字节：
+
+```text
+0x208 :  00 00 00 00     →  0
+0x20C :  01 00 00 00     →  1
+0x210 :  03 00 00 00     →  3
+
+0x70  :  03 01 00 00     →  0x103     string_ids[0]
+0x74  :  10 01 00 00     →  0x110     string_ids[1]
+0x78  :  15 00 00 00     →  0x015     string_ids[2]
+0x7C  :  50 01 00 00     →  0x150     string_ids[3]
+0x80  :  20 01 00 00     →  0x120     string_ids[4]
+
+0x015 :  01 56 00                  "V"
+0x103 :  01 49 00                  "I"
+0x110 :  12 4C 6A 61 76 61 2F 6C 61 6E 67 2F 53 74 72 69 6E 67 3B 00   "Ljava/lang/String;"
+0x120 :  03 61 62 63 00            "abc"
+0x150 :  02 5B 42 00               "[B"
+```
+
+假设要读第 2 个类型
+
+第一步，算它在数组里的位置：`0x208 + 2 × 4 = 0x210`
+
+第二步，读那个格子的 4 字节：`03 00 00 00`，小端读出来是 `3`
+
+第三步，去数组里取第 3 项：`0x70 + 3 × 4 = 0x7C`
+
+第四步，读 `0x7C` 的 4 字节：`50 01 00 00`，小端读出来是 `0x150`
+
+第五步，跳到 `0x150`，在 `0x150` 处读一段：
+
+- 第一个字节 `02` → 这段有 2 个字
+- 跳过 `02`，读后面：`5B 42` → `[` `B`
+- 遇到 `00` → 结束
+
+结果就是 `"[B"`，即 byte 数组类型
+
+### proto_ids 数组
+
+一个方法签名 = 返回什么 + 要什么参数
+
+```c
+//数组类型
+struct ProtoId {
+  uint32_t shorty_idx_;                    // 0x00  指向 string_ids 数组的下标，内容是短签名
+  uint16_t return_type_idx_;               // 0x04  指向 type_ids 数组的下标，内容是返回类型
+  uint16_t pad_;                           // 0x06  填充，恒 0
+  uint32_t parameters_off_;                // 0x08  文件内绝对偏移，指向 type_list，0 表示无参数
+};
+```
+
+假设：
+
+```text
+proto_ids_size_ = 3
+proto_ids_off_  = 0x400
+
+0x400 : 02 00 00 00  01 00  00 00  00 00 00 00     proto_ids[0]
+0x40C : 05 00 00 00  01 00  00 00  80 04 00 00     proto_ids[1]
+0x418 : 03 00 00 00  06 00  00 00  00 00 00 00     proto_ids[2]
+```
+
+假设要读第 1 个原型
+
+第一步，算位置：`0x400 + 1 × 12 = 0x40C`
+
+第二步，从 `0x40C` 读 12 字节，拆成三段：
+
+```text
+shorty_idx_      = 05 00 00 00  → 5
+return_type_idx_ = 01 00        → 1
+pad_             = 00 00        → 忽略
+parameters_off_  = 80 04 00 00  → 0x480
+```
+
+第三步：
+
+**`shorty_idx_ = 5`** 是 `string_ids` 下标 → `string_ids[5]` → 读到字符串 `"VIL"`
+
+**`return_type_idx_ = 1`** 是 `type_ids` 下标 → `type_ids[1]` → 读到类型 `V`（void）
+
+**`parameters_off_ = 0x480`** 是文件偏移，直接跳过去：
+
+```text
+0x480 : 02 00 00 00     size = 2，说明有 2 个参数
+0x484 : 03 00           type_idx = 3  → type_ids[3] → "I"
+0x486 : 04 00           type_idx = 4  → type_ids[4] → "Ljava/lang/String;"
+```
+
+最后：
+
+```text
+ret void，参数是 (int, String)
+```
+
+对应 Java 签名就是 `void foo(int, String)`
+
+### field_ids 数组
+
+用于唯一确定一个字段
+
+```c
+//数组类型
+struct FieldId {
+  uint16_t class_idx_;                     // 0x00  指向 type_ids 数组的下标，字段所属的类
+  uint16_t type_idx_;                      // 0x02  指向 type_ids 数组的下标，字段自身的类型
+  uint32_t name_idx_;                      // 0x04  指向 string_ids 数组的下标，字段名
+};
+```
+
+假设：
+
+```text
+field_ids_size_ = 3
+field_ids_off_  = 0x300
+```
+
+那 `field_ids` 数组从 `0x300` 开始，3 个元素，每个 8 字节：
+
+```text
+0x300 : 0C 00  01 00  58 00 00 00     field_ids[0]
+0x308 : 0C 00  01 00  5A 00 00 00     field_ids[1]
+0x310 : 0C 00  02 00  5A 00 00 00     field_ids[2]
+```
+
+假设要读第 0 个字段
+
+第一步，算位置：`0x300 + 0 × 8 = 0x300`
+
+第二步，从 `0x300` 读 8 字节，拆成三段：
+
+```text
+class_idx_ = 0C 00        → 12
+type_idx_  = 01 00        → 1
+name_idx_  = 58 00 00 00  → 88
+```
+
+第三步，三个数字各去查表：
+
+```text
+class_idx_ = 12  →  type_ids[12]   →  "Lcom/example/Foo;"
+type_idx_  = 1   →  type_ids[1]    →  "I"
+name_idx_  = 88  →  string_ids[88] →  "sUserId"
+```
+
+第四步，拼起来：
+
+```text
+int com.example.Foo.sUserId
+```
+
+### method_ids 数组
+
+用于唯一确定一个方法
+
+```c
+//数组类型
+struct MethodId {
+  uint16_t class_idx_;                     // 0x00  指向 type_ids 数组的下标，方法所属的类
+  uint16_t proto_idx_;                     // 0x02  指向 proto_ids 数组的下标，方法签名
+  uint32_t name_idx_;                      // 0x04  指向 string_ids 数组的下标，方法名
+};
+```
+
+假设：
+
+```text
+method_ids_size_ = 100
+method_ids_off_  = 0x800
+```
+
+那 `method_ids` 数组从 `0x800` 开始，每 8 字节一格：
+
+```text
+0x800 : 04 00  01 00  58 00 00 00     method_ids[0]
+0x808 : 04 00  01 00  5A 00 00 00     method_ids[1]
+0x810 : 04 00  02 00  5A 00 00 00     method_ids[2]
+```
+
+假设要读第 0 个方法
+
+第一步，算位置：`0x800 + 0 × 8 = 0x800`
+
+第二步，从 `0x800` 读 8 字节，拆成三段：
+
+```text
+class_idx_ = 04 00        → 4
+proto_idx_ = 01 00        → 1
+name_idx_  = 58 00 00 00  → 88
+```
+
+第三步，查表：
+
+```text
+class_idx_ = 4  →  type_ids[4]  →  "Lcom/example/Foo;"
+proto_idx_ = 1  →  proto_ids[1] →  返回 void，参数 (int, String)
+name_idx_  = 88 →  string_ids[88] →  "foo"
+```
+
+最后：
+
+```text
+void com.example.Foo.foo(int, String)
+```
+
+### class_defs 数组
+
+给出类的全部信息——它是什么类、能不能继承、父类是谁、实现了哪些接口、源文件叫什么、注解在哪、字段和方法定义在哪、静态字段的初始值在哪
+
+```text
+string_ids / type_ids / proto_ids / field_ids / method_ids   →  引用表
+class_defs                                                   →  定义表
+```
+
+```c
+//数组类型
+struct ClassDef {
+  uint32_t class_idx_;                     // 0x00  指向 type_ids 数组的下标，这个类本身
+  uint32_t access_flags_;                  // 0x04  访问标志（public/final/interface/...）
+  uint32_t superclass_idx_;                // 0x08  指向 type_ids 数组的下标，父类；0xFFFFFFFF 表示没有父类
+  uint32_t interfaces_off_;                // 0x0C  文件偏移，指向 type_list（实现的接口）；0 表示没有
+  uint32_t source_file_idx_;               // 0x10  指向 string_ids 数组的下标，源文件名；0xFFFFFFFF 表示未知
+  uint32_t annotations_off_;               // 0x14  文件偏移，指向 annotations_directory_item；0 表示没有注解
+  uint32_t class_data_off_;                // 0x18  文件偏移，指向 class_data_item（字段和方法的定义）；0 表示空类
+  uint32_t static_values_off_;             // 0x1C  文件偏移，指向 encoded_array_item（静态字段初始值）；0 表示无
+};
+```
+
+假设：
+
+```text
+class_defs_size_ = 1
+class_defs_off_  = 0xA00
+```
+
+ `class_defs` 数组从 `0xA00` 开始：
+
+```text
+0xA00 : 04 00 00 00   01 00 00 00   05 00 00 00   00 00 00 00
+0xA10 : FF FF FF FF   00 00 00 00   00 12 00 00   00 00 00 00
+```
+
+第一步，读这 32 字节，拆成八段：
+
+```text
+class_idx_         = 4            → type_ids[4]
+access_flags_      = 0x1          → ACC_PUBLIC
+superclass_idx_    = 5            → type_ids[5]
+interfaces_off_    = 0            → 没有实现接口
+source_file_idx_   = 0xFFFFFFFF   → 没有源文件名
+annotations_off_   = 0            → 没有注解
+class_data_off_    = 0x1200       → 字段和方法定义在 0x1200
+static_values_off_ = 0            → 没有静态初始值
+```
+
+第二步，展开能直接查表的两项：
+
+```text
+class_idx_ = 4       →  type_ids[4] = "Lcom/example/Foo;"
+superclass_idx_ = 5  →  type_ids[5] = "Ljava/lang/Object;"
+```
+
+第三步，读出来是这样一句话：
+
+```text
+public class com.example.Foo extends java.lang.Object
+    字段和方法的定义在文件偏移 0x1200 处
+    没有接口、没有注解、没有静态初始值、不知道源文件名
+```
+
+类的具体内容（有哪些字段、有哪些方法、每个方法的代码在哪）在 `class_data_off_` 指向的那段里
+
+```text
+class_defs[i].class_data_off_
+  →  class_data_item
+       →  静态字段表
+       →  实例字段表
+       →  直接方法表（static / private / 构造器）
+       →  虚方法表
+            →  每个方法的 code_off_
+                  →  code_item（真正的字节码）
+```
+
+### class_data_item
+
+```c
+struct class_data_item {
+  uleb128 static_fields_size;      // 静态字段个数
+  uleb128 instance_fields_size;    // 实例字段个数
+  uleb128 direct_methods_size;     // 直接方法个数（static / private / 构造器）
+  uleb128 virtual_methods_size;    // 虚方法个数
+
+  encoded_field  static_fields  [static_fields_size];
+  encoded_field  instance_fields[instance_fields_size];
+  encoded_method direct_methods[direct_methods_size];
+  encoded_method virtual_methods[virtual_methods_size];
+};
+
+struct encoded_field {
+  uleb128 field_idx_diff;          // 相对上一项的差值
+  uleb128 access_flags;
+};
+
+struct encoded_method {
+  uleb128 method_idx_diff;         // 相对上一项的差值
+  uleb128 access_flags;
+  uleb128 code_off;                // 0 表示没有代码（native / abstract）
+};
+```
+
+举例：
+
+```java
+class Foo {
+  static int sA;      // field_ids[10]
+  static int sB;      // field_ids[11]
+  int mX;             // field_ids[12]
+
+  Foo() {}            // method_ids[20]
+  static void bar(){} // method_ids[21]
+  void foo() {}       // method_ids[22]
+}
+```
+
+`class_defs[i].class_data_off_ = 0x1200`，从 `0x1200` 开始读：
+
+```text
+0x1200 : 02                    static_fields_size   = 2
+0x1201 : 01                    instance_fields_size = 1
+0x1202 : 02                    direct_methods_size  = 2
+0x1203 : 01                    virtual_methods_size = 1
+
+静态字段 1：
+0x1204 : 0A                    field_idx_diff = 10   →  字段 10
+0x1205 : 09                    access_flags = 0x09  →  STATIC | PUBLIC
+
+静态字段 2：
+0x1206 : 01                    field_idx_diff = 1    →  10 + 1 = 字段 11
+0x1207 : 09                    access_flags = 0x09
+
+实例字段 1：
+0x1208 : 0C                    field_idx_diff = 12   →  字段 12（注意：从 0 重新算，不是 11+12）
+0x1209 : 01                    access_flags = 0x01  →  PUBLIC
+
+直接方法 1：
+0x120A : 14                    method_idx_diff = 20  →  方法 20（构造器）
+0x120B : 01                    access_flags = 0x01
+0x120C : 80 02                 code_off = 256        →  代码在 0x100
+
+直接方法 2：
+0x120E : 01                    method_idx_diff = 1   →  20 + 1 = 方法 21
+0x120F : 01                    access_flags = 0x01
+0x1210 : 30                    code_off = 0x30
+
+虚方法 1：
+0x1211 : 16                    method_idx_diff = 22  →  方法 22（从 0 重新算）
+0x1212 : 01                    access_flags = 0x01
+0x1213 : 50                    code_off = 0x50
+```
+
+通过`code_off` 连通字节码
+
+```text
+class_data 里的 encoded_method.code_off
+  →  非 0 时跳到文件的那个偏移
+  →  读到 code_item
+  →  code_item 里的 insns 才是真正的字节码
+```
+
+`code_off = 0` 表示这个方法没有实现——抽象方法、接口方法、native 方法都是这样
+
+### code_item
+
+```c
+struct CodeItem {
+  uint16_t registers_size_;            // 0x00  这个方法总共用几个寄存器
+  uint16_t ins_size_;                  // 0x02  入参占用几个寄存器（含 this）
+  uint16_t outs_size_;                 // 0x04  调用别的方法时最多需要几个寄存器
+  uint16_t tries_size_;                // 0x06  try 块个数
+  uint32_t debug_info_off_;            // 0x08  指向 debug_info_item，0 表示没有
+  uint32_t insns_size_in_code_units_;  // 0x0C  insns 的个数，单位是 16 位字
+  uint16_t insns_[1];                  // 0x10  字节码本体
+};
+```
+
+```java
+static int add(int a, int b) { return a + b; }
+```
+
+假设它的 `code_off = 0x100`，从 `0x100` 开始读：
+
+```text
+0x100 : 03 00                  registers_size = 3        → v0, v1, v2
+0x102 : 02 00                  ins_size       = 2        → 参数占 v1, v2
+0x104 : 00 00                  outs_size      = 0        → 不调用别的方法
+0x106 : 00 00                  tries_size     = 0        → 没有 try 块
+0x108 : 00 00 00 00            debug_info_off = 0        → 没有调试信息
+0x10C : 03 00 00 00            insns_size     = 3        → 3 个 16 位字 = 6 字节
+0x110 : 90 00 01 02            add-int v0, v1, v2
+0x114 : 0F 00                  return v0
+```
+
+三条信息合起来读懂这个方法：
+
+```text
+寄存器：v0 放结果，v1 和 v2 是参数
+指令 1：90 00 01 02  →  add-int v0, v1, v2
+指令 2：0F 00        →  return v0
+```
+
+### map_list
+
+`header` 里只有 6 个 id 表的位置（string/type/proto/field/method/class_defs）。但文件里还有大量别的东西——方法体、类数据、参数字符串、调试信息
+
+`map_list` 则负责列出"文件里都有什么、各有多少、从哪开始"
+
+```text
+第 1 条： 有一批 header，       1 个，        在文件开头
+第 2 条： 有一批 字符串表项，   344 个，      从 0x70 开始
+第 3 条： 有一批 类型表项，     111 个，      从 0x608 开始
+第 4 条： 有一批 方法体，       18432 个，    从 0x2A400 开始
+```
+
+```c
+struct MapList {
+  uint32_t size_;      // 清单里有多少条
+  MapItem  list_[1];   // 每条 12 字节
+};
+
+struct MapItem {
+  uint16_t type_;      // 0x00  这批是什么东西
+  uint16_t unused_;    // 0x02  恒 0
+  uint32_t size_;      // 0x04  这批有几个
+  uint32_t offset_;    // 0x08  这批从哪个偏移开始
+};
+```
+
+位置由 `header.map_off_`（header 偏移 `0x34`）给出。
+
+假设 `header.map_off_ = 0x2000`：
+
+```text
+0x2000 : 05 00 00 00              size = 5，清单里 5 条
+
+第 1 条：
+0x2004 : 00 00                     type = 0x0000  header_item
+0x2006 : 00 00                     unused
+0x2008 : 01 00 00 00               size = 1 个
+0x200C : 00 00 00 00               offset = 0x0
+
+第 2 条：
+0x2010 : 01 00                     type = 0x0001  string_id_item
+0x2012 : 00 00                     unused
+0x2014 : 58 01 00 00               size = 344 个
+0x2018 : 70 00 00 00               offset = 0x70
+
+第 3 条：
+0x201C : 02 00                     type = 0x0002  type_id_item
+0x201E : 00 00                     unused
+0x2020 : 6F 00 00 00               size = 111 个
+0x2024 : 08 06 00 00               offset = 0x608
+```
+
+读出来：
+
+```text
+header_item     1 个，    在 0x0
+string_id_item  344 个，  从 0x70 开始（344 × 4 = 0x560 字节，到 0x5D0）
+type_id_item    111 个，  从 0x608 开始
+```
+
+### encoded_array_item / encoded_value
+
+`class_defs` 里的字段 ，指向一段数据，记载类的所有静态字段初始值。
+
+```c
+struct encoded_array_item {
+  uleb128 size;                    // 有几个值
+  encoded_value values[size];      // 每个值长度不等
+};
+
+struct encoded_value {
+  uint8 value_arg_and_type;        // 高 3 位 = value_arg，低 5 位 = value_type
+  uint8 value[value_arg + 1];      // 小端，字节数由 value_arg 决定
+};
+```
+
+```text
+高 3 位：这个值占几个字节
+低 5 位：这个值是什么类型
+```
+
+```text
+0x04  →  高 3 位 000（占 1 字节），低 5 位 0x04（INT）
+0x17  →  高 3 位 000（占 1 字节），低 5 位 0x17（STRING）
+0x24  →  高 3 位 001（占 2 字节），低 5 位 0x04（INT）
+```
+
+```java
+static int     sA = 42;
+static String  sB = "abc";
+static boolean sC = true;
+```
+
+`static_values_off_ = 0x1600`：
+
+```text
+0x1600 : 03            值的个数 3
+0x1601 : 04            INT，占 1 字节
+0x1602 : 2A            → 42
+0x1603 : 17            STRING，占 1 字节
+0x1604 : 05            → string_ids[5] = "abc"
+0x1605 : 1F            BOOLEAN，占 1 字节
+0x1606 : 01            → true
+```
