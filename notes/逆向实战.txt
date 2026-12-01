@@ -1,0 +1,1002 @@
+Title: 完全逆向某应用，完成脱壳、Frida Root 过检测、设备指纹风控点伪造 
+DateTime: 2026.12.01 / 10:00
+Id: 20261201-Re
+Order: 19
+Status: Reverse Engineering
+Color: #ff5500
+Summary: 逆穿了...完全胜利....
+---
+# 完全逆向某 APP
+
+APP 加壳，Frida 注入被检测造成闪退，带有 Root 检测，会在登录时采集设备指纹与硬件信息
+
+网上有许多指导该商业加固的思路，这是典型的内存加载壳了，前辈们讲的都很不错，下面是我个人的解法
+
+## 脱壳
+
+使用 Magisk 的 mount namspace 能力，错开 Root 检测，adb 起应用，既然使用 frida 注入会被检测，那利用高维的 Root 进行探测，看内存发现出现较多匿名段，写一个脚本将其 Dump 下来
+
+```python
+#!/usr/bin/env python3
+
+import argparse
+import pathlib
+import shutil
+import subprocess
+import tempfile
+
+ADB = r"D:\CTF\platform-tools-latest-windows\platform-tools\adb.exe"
+PY = "/data/data/com.termux/files/usr/bin/python3"
+DEV_OUT = "/data/local/tmp/_dump_out"
+
+
+# ---------------------------------------------------------------- 设备端
+
+DEV_SCRIPT = r'''
+import os, re, struct, hashlib, sys
+
+PID          = @@PID@@
+OUT          = @@OUT@@
+MIN_REGION   = @@MIN_REGION@@
+MIN_CLASSES  = @@MIN_CLASSES@@
+
+HEADER_SIZES = (0x70, 0x78)
+ENDIAN_TAG   = 0x12345678
+MAGIC        = re.compile(rb"dex\x0a0[0-9][0-9]\x00")
+CHUNK        = 4 << 20
+
+def say(s):
+    sys.stdout.write(s + "\n")
+    sys.stdout.flush()
+
+os.makedirs(OUT, exist_ok=True)
+
+maps = open("/proc/%d/maps" % PID).read()
+regions = []
+for line in maps.splitlines():
+    p = line.split(None, 5)
+    if len(p) < 5:
+        continue
+    if "[anon:libc_malloc]" not in line:
+        continue
+    try:
+        s, e = (int(x, 16) for x in p[0].split("-"))
+    except ValueError:
+        continue
+    if e - s >= MIN_REGION:
+        regions.append((s, e))
+
+say("REGIONS %d" % len(regions))
+for s, e in regions:
+    say("REGION %x %x %d" % (s, e, e - s))
+
+idx = 1
+for start, end in regions:
+    try:
+        f = open("/proc/%d/mem" % PID, "rb", buffering=0)
+        f.seek(start)
+    except OSError as ex:
+        say("OPENERR %x %s" % (start, ex))
+        continue
+
+    buf = bytearray()
+    off = start
+    while off < end:
+        n = min(CHUNK, end - off)
+        try:
+            b = f.read(n)
+        except OSError as ex:
+            say("READERR %x %s" % (off, ex))
+            break
+        if not b:
+            break
+        buf += b
+        off += len(b)
+    f.close()
+    say("READ %x %d" % (start, len(buf)))
+
+    limit = len(buf) - 0x70
+    for m in MAGIC.finditer(buf):
+        o = m.start()
+        if o > limit:
+            continue
+        try:
+            file_size, header_size, endian = struct.unpack_from("<III", buf, o + 0x20)
+            class_count = struct.unpack_from("<I", buf, o + 0x60)[0]
+        except struct.error:
+            continue
+
+        if header_size not in HEADER_SIZES:
+            continue
+        if endian != ENDIAN_TAG:
+            continue
+        if file_size < 0x70:
+            continue
+        if class_count < MIN_CLASSES:
+            continue
+        if o + file_size > len(buf):
+            say("SKIP_CROSS %x %d %d" % (start + o, file_size, len(buf) - o))
+            continue
+
+        blob = bytes(buf[o:o + file_size])
+        digest = hashlib.sha256(blob).hexdigest()
+        name = "classes_%02d_%s.dex" % (idx, digest[:10])
+        with open(os.path.join(OUT, name), "wb") as g:
+            g.write(blob)
+        idx += 1
+        say("DEX %s %d %d %x" % (name, file_size, class_count, start + o))
+
+    del buf
+
+say("DONE %d" % (idx - 1))
+'''
+
+
+# ---------------------------------------------------------------- 主机端
+
+def shq(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+class Device:
+    def __init__(self, serial):
+        self.serial = serial
+
+    def _base(self):
+        return [ADB, "-s", self.serial]
+
+    def shell(self, cmd, timeout=120, stdin=None):
+        return subprocess.run(
+            self._base() + ["shell", f"su -c {shq(cmd)}"],
+            input=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+
+    def pull(self, remote, local):
+        return subprocess.run(
+            self._base() + ["pull", remote, str(local)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+
+def main():
+    ap = argparse.ArgumentParser(description="从运行中进程内存提取 DEX(设备端扫描)")
+    ap.add_argument("--package", required=True)
+    ap.add_argument("--serial", required=True, help="如 192.168.5.35:34373")
+    ap.add_argument("--out", default="recovered-dex")
+    ap.add_argument("--min-region-mib", type=int, default=32)
+    ap.add_argument("--min-classes", type=int, default=18)
+    ap.add_argument("--timeout", type=int, default=900, help="设备端执行超时(秒)")
+    args = ap.parse_args()
+
+    dev = Device(args.serial)
+
+    pid_out = dev.shell(f"pidof {args.package}")
+    pids = pid_out.stdout.decode("utf-8", "replace").split()
+    if not pids:
+        raise SystemExit(f"找不到进程 {args.package},确认应用正在运行")
+    pid = int(pids[0])
+
+    print(f"[*] serial={args.serial}  pid={pid}")
+
+    dev.shell(f"rm -rf {DEV_OUT}")
+
+    script = (DEV_SCRIPT
+              .replace("@@PID@@", str(pid))
+              .replace("@@OUT@@", '"%s"' % DEV_OUT)
+              .replace("@@MIN_REGION@@", str(args.min_region_mib * 1024 * 1024))
+              .replace("@@MIN_CLASSES@@", str(args.min_classes)))
+
+    print("[*] 设备端开始读取并扫描 …")
+    r = dev.shell(f"{PY} -", timeout=args.timeout, stdin=script.encode("utf-8"))
+
+    text = r.stdout.decode("utf-8", "replace")
+    errors = r.stderr.decode("utf-8", "replace").strip()
+
+    dex = []
+    for line in text.splitlines():
+        if line.startswith("DEX "):
+            _, name, size, classes, addr = line.split()
+            dex.append({
+                "file": name,
+                "size": int(size),
+                "classes": int(classes),
+                "address": hex(int(addr, 16)),
+            })
+        elif line.startswith(("REGIONS ", "REGION ", "READ ", "DONE")):
+            print("    " + line)
+        elif line.startswith(("SKIP_CROSS ", "READERR ", "OPENERR ")):
+            print("    [!] " + line)
+        elif line.strip():
+            print("    " + line)
+
+    if errors:
+        print("[stderr] " + errors[:2000])
+    if r.returncode != 0:
+        raise SystemExit(f"设备端退出码 {r.returncode}")
+
+    if not dex:
+        raise SystemExit("一份 DEX 都没切出来。看上面的 REGIONS / READ 行")
+
+    out_dir = pathlib.Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        print(f"[*] 拉回 {len(dex)} 份 DEX …")
+        dev.pull(DEV_OUT, tmp)
+        src = tmp / pathlib.Path(DEV_OUT).name
+        if not src.is_dir():
+            src = tmp
+        for rec in dex:
+            shutil.move(str(src / rec["file"]), str(out_dir / rec["file"]))
+            print(f"[+] {rec['file']}  size={rec['size']:,}  classes={rec['classes']}")
+
+    dev.shell(f"rm -rf {DEV_OUT}")
+
+    print(f"\n[*] 完成:{len(dex)} 份,共 {sum(d['size'] for d in dex):,} 字节 → {out_dir}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+将 Dump 出的 DEX 交给 jadx 观察，非常好，没有少 code_item 不是抽取壳，逻辑也挺完整，那我们尝试重建
+
+先看壳怎么启动，追 XML 看它的 `Application` 切到 `android:name="com.secneo.apkwrapper.AW"`，找他的 `attachbasecontext`，这里涨知识了hhh，以前一直以为第一执行权是`attachbasecontext`，其实第一执行权是 `AppComponentFactory.instantiateClassLoader()`
+
+![broken](../assets/images/chaoxing/image0.png)
+
+![broken](../assets/images/chaoxing/image1.png)
+
+总之，壳下沉到 Dexhelper.so 进行解密，不过我们都拿到业务逻辑了，懒得分析了
+
+使用 apktool 解包，改一下 XML 内部的几个关键处如下:___
+
+再重编译回去，把壳 dex 删了 ，dump 出来的 dex 放回去，解密 so 也删了，Align 一下 ，重签，打开成功，但真成功了吗hhh，进程直接被杀了，adb logcat 看一眼
+
+
+```text
+ActivityManager: Process com.chaoxing.mobilx (pid xxx) has died: fg TOP
+ActivityManager: ... reason=1 (EXIT_SELF) status=0
+Zygote: Process exited cleanly (0)
+```
+
+cleanly exit 那就有意思了，我一开始以为会是那种常见反调故意乱指指针到异常区导致退出，不过没关系，写探测脚本 Hook java 层和 Native 层的常见 exit 函数，结果什么都没有，那说明什么？说明是 svc 直接陷入内核再杀的，问为什么不写 backtrace 查崩溃？因为干净退出，崩溃的话 logcat 不可能什么都没有
+
+写个脚本扫一下 SVC + 93 94 号 这两分别是 exit 和 exit_group 
+
+```python
+"""
+py -3.11 scan_svc.py chaoxing-base.apk
+"""
+import re
+import struct
+import sys
+import zipfile
+
+SVC_RE = re.compile(re.escape(b'\x01\x00\x00\xd4'))   # svc #0
+MOVZ_W8 = 0x52800008      # movz w8, #imm
+MOVZ_X8 = 0xD2800008      # movz x8, #imm
+MASK = 0xFF80001F         # 固定 sf + opc(MOVZ) + Rd=8，放开 imm16
+NAMES = {93: 'exit', 94: 'exit_group'}
+NOP = b'\x1f\x20\x03\xd5'
+
+
+def find_exit_sites(blob):
+    """返回 [(文件偏移, 调用号)]，只收 93 / 94。"""
+    hits = []
+    for m in SVC_RE.finditer(blob):
+        off = m.start()
+        # 往前最多 10 条指令找 movz，找到就停（最近的赋值才有效）
+        for back in range(4, 40, 4):
+            pos = off - back
+            if pos < 0 or pos % 4:
+                continue
+            word = struct.unpack_from('<I', blob, pos)[0]
+            if (word & MASK) in (MOVZ_W8, MOVZ_X8):
+                nr = (word >> 5) & 0xFFFF
+                if nr in NAMES:
+                    hits.append((off, nr))
+                break
+    return hits
+
+
+def patch_so(blob):
+    """把命中的 svc 改成 nop，其余字节不动。"""
+    buf = bytearray(blob)
+    for off, _nr in find_exit_sites(blob):
+        buf[off:off + 4] = NOP
+    return bytes(buf)
+
+
+def main(apk_path):
+    n_libs = 0
+    n_sites = 0
+
+    with zipfile.ZipFile(apk_path) as z:
+        for info in z.infolist():
+            if not info.filename.endswith('.so'):
+                continue
+            n_libs += 1
+
+            blob = z.read(info.filename)          # 解压后的完整字节
+            hits = find_exit_sites(blob)
+            if not hits:
+                continue
+
+            print(f'{info.filename}  ({len(blob)} bytes)')
+            for off, nr in hits:
+                print(f'    off=0x{off:X}   x8={nr} ({NAMES[nr]})')
+                n_sites += 1
+
+    print(f'--- 扫描 {n_libs} 个库，命中 {n_sites} 处')
+
+
+if __name__ == '__main__':
+    main(sys.argv[1] if len(sys.argv) > 1 else 'chaoxing-base.apk')
+```
+
+扫出来 83 处相关，而且逻辑和分布位置非常相似，再写一个脚本全部 nop 掉，再重装，又被杀了：
+
+```text
+11-28 11:07:22.528 D/chaoxing.mobilx(20519): JNI_OnLoad success
+11-28 11:07:23.955 D/AndroidRuntime(20519): Shutting down VM
+11-28 11:07:23.956 E/AndroidRuntime(20519): FATAL EXCEPTION: main
+11-28 11:07:23.956 E/AndroidRuntime(20519): Process: com.chaoxing.mobilx, PID: 20519
+11-28 11:07:23.956 E/AndroidRuntime(20519): java.lang.RuntimeException: Unable to create application com.chaoxing.mobile.AppApplication: java.lang.RuntimeException: 验证失败
+11-28 11:07:23.956 E/AndroidRuntime(20519): 	at android.app.ActivityThread.handleBindApplication(ActivityThread.java:6998)
+11-28 11:07:23.956 E/AndroidRuntime(20519): 	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2228)
+11-28 11:07:23.956 E/AndroidRuntime(20519): 	at android.os.Handler.dispatchMessage(Handler.java:106)
+11-28 11:07:23.956 E/AndroidRuntime(20519): 	at android.os.Looper.loopOnce(Looper.java:210)
+11-28 11:07:23.956 E/AndroidRuntime(20519): 	at android.os.Looper.loop(Looper.java:299)
+11-28 11:07:23.956 E/AndroidRuntime(20519): 	at android.app.ActivityThread.main(ActivityThread.java:8136)
+11-28 11:07:23.956 E/AndroidRuntime(20519): Caused by: java.lang.RuntimeException: 验证失败
+11-28 11:07:23.956 E/AndroidRuntime(20519): 	at com.chaoxing.libencrypt.Encrypt.native_init(Native Method)
+11-28 11:07:23.956 E/AndroidRuntime(20519): 	at p2b.m(...:1)
+11-28 11:07:23.956 E/AndroidRuntime(20519): 	at p2b.c(...:57)
+11-28 11:07:23.956 E/AndroidRuntime(20519): 	at com.chaoxing.mobile.AppApplication.onCreate(...:324)
+11-28 11:07:23.956 E/AndroidRuntime(20519): 	at android.app.Instrumentation.callApplicationOnCreate(Instrumentation.java:1277)
+```
+
+但是这次信息不少，看到com.chaoxing.libencrypt.Encrypt.native_init(Native Method)
+
+那直接去查一下这个so，闹麻了字符串都不加密，直接查 验证失败 就行
+
+找到`Java_com_chaoxing_libencrypt_Encrypt_native_1init`，分析一下逻辑，改一下跳转条件，回去再试一下，成功了
+
+## 过frida保护
+
+直接写脚本，在 spawn 模式下安装 hook，hook 常见函数和字符串，js 如下：
+
+```js
+var fdmap = {};
+var pid = Process.id;
+var seen = {};
+
+var BLOCK = /lib(DWIMECore|dexjni|RiskStub|securitylib|msaoaidsec)\.so/;
+
+function falsify(path) {
+    if (!path) return false;
+    return path.indexOf('/proc/self/task') === 0
+        || path.indexOf('/proc/self/fd') === 0
+        || path.indexOf('/proc/' + pid + '/task') === 0
+        || path.indexOf('/proc/' + pid + '/fd') === 0;
+}
+
+function norm(p) {
+    return p.replace(/[0-9]+/g, 'N');
+}
+
+function hit(key, line, ctx) {
+    if (seen[key]) { seen[key]++; return; }
+    seen[key] = 1;
+    console.log(line);
+    if (ctx) stack(ctx);
+}
+
+function _if(p) {
+    if (!p) return false;
+    if (p.indexOf('/proc/self') === 0) return true;
+    if (p.indexOf('/proc/' + pid) === 0) return true;
+    return false;
+}
+//确认so所属和offset
+function where(addr) {
+    try {
+        var m = Process.findModuleByAddress(addr);
+        return m ? (m.name + '+0x' + addr.sub(m.base).toString(16)) : addr.toString();
+    } catch (e) {
+        return String(addr);
+    }
+}
+//利用Thread.backtrace反查调用链
+function stack(ctx) {
+    try {
+        Thread.backtrace(ctx, Backtracer.FUZZY)
+            .slice(0, 12)
+            .forEach(function (f, i) {
+                console.log('    #' + i + '  ' + where(f));
+            });
+    } catch (e) {
+        console.log('    [fallback]');
+    }
+}
+var PATH_FUNCS = [
+    ['open',        0],
+    ['openat',      1],
+    ['__openat_2',  1],
+    ['access',      0],
+    ['faccessat',   1],
+    ['stat',        0],
+    ['lstat',       0],
+    ['fstatat',     1],
+    ['stat64',      0],
+    ['lstat64',     0],
+    ['fstatat64',   1],
+];
+
+PATH_FUNCS.forEach(function (e) {
+    var name = e[0], idx = e[1];
+    var addr = null;
+    try { addr = Module.getExportByName('libc.so', name); } catch (err) { addr = null; }
+    if (addr === null) return;
+
+    Interceptor.attach(addr, {
+        onEnter: function (args) {
+            var p = null;
+            try { p = args[idx].readUtf8String(); } catch (err) { return; }
+            if (!_if(p)) return;
+            this.__path = p;
+        },
+        onLeave: function (ret) {
+            if (!this.__path) return;
+
+            if (falsify(this.__path)) {
+                ret.replace(ptr(-1));
+                hit('F|' + name + '|' + norm(this.__path),
+                    '[Falsified] ' + name + '  ' + norm(this.__path), null);
+                return;
+            }
+
+            var r = ret.toInt32();
+            if (r < 0) {
+                hit('U|' + name + '|' + this.__path,
+                    '[Unfounded] ' + name + '  ' + this.__path, null);
+                return;
+            }
+
+            var isOpen = (name === 'open' || name === 'openat' || name === '__openat_2');
+            if (isOpen) fdmap[r] = this.__path;
+
+            hit(name + '|' + this.__path,
+                '\n[Detected!] ' + name + '  ' + this.__path,
+                this.context);
+        }
+    });
+});
+
+['read', 'pread', 'pread64'].forEach(function (name) {
+    var addr = null;
+    try { addr = Module.getExportByName('libc.so', name); } catch (e) { addr = null; }
+    if (addr === null) return;
+
+    Interceptor.attach(addr, {
+        onEnter: function (args) {
+            this.__path = fdmap[args[0].toInt32()];
+        },
+        onLeave: function (ret) {
+            if (!this.__path) return;
+
+            if (falsify(this.__path)) {
+                ret.replace(ptr(0));
+                hit('F|' + name + '|' + norm(this.__path),
+                    '[Falsified] ' + name + '  ' + norm(this.__path), null);
+                return;
+            }
+
+            var n = ret.toInt32();
+            if (n <= 0) {
+                hit('U|' + name + '|' + this.__path,
+                    '[Unfounded] ' + name + '  ' + this.__path, null);
+                return;
+            }
+
+            hit(name + '|' + this.__path,
+                '\n[Detected!] ' + name + '  ' + this.__path,
+                this.context);
+        }
+    });
+});
+// 防止fd复用污染结果close 时要删
+var closeAddr = null;
+try { closeAddr = Module.getExportByName('libc.so', 'close'); } catch (e) { closeAddr = null; }
+if (closeAddr !== null) {
+    Interceptor.attach(closeAddr, {
+        onEnter: function (args) {
+            delete fdmap[args[0].toInt32()];
+        }
+    });
+}
+```
+
+![broken](../assets/images/chaoxing/image2.png)
+
+对每个 detected 到的修改返回值，即可过 frida 检测，后续测试 frida 已可以正常使用
+
+## Root 保护
+
+同理 hook 常见字符串与函数，反追其所属so和offset，令人忍俊不禁的是，导出表的符号完全没有混淆，世界是一个巨大的草台班子
+
+![broken](../assets/images/chaoxing/image3.png)
+
+总结检查点如下
+
+**su（17 条）**
+```
+/system/bin/su            /system/xbin/su
+/system/sbin/su           /sbin/su
+/su/bin/su                /vendor/bin/su
+/data/local/su            /data/local/bin/su
+/data/local/xbin/su       /cache/su
+/data/su                  /dev/su
+/system/bin/.ext/su       /system/bin/failsafe/su
+/system/sd/xbin/su        /system/usr/we-need-root/su
+/system/app/Superuser.apk
+```
+
+**busybox（16 条）**
+```
+/data/local/busybox       /data/local/bin/busybox
+/data/local/xbin/busybox  /sbin/busybox
+/su/bin/busybox           /system/bin/busybox
+/system/bin/.ext/busybox  /system/bin/failsafe/busybox
+/system/sd/xbin/busybox   /system/usr/we-need-root/busybox
+/system/xbin/busybox      /system/sbin/busybox
+/vendor/bin/busybox       /cache/busybox
+/data/busybox             /dev/busybox
+```
+
+**magisk**
+```
+/data/local/magisk        /data/local/bin/magisk
+/data/local/xbin/magisk   /sbin/magisk
+/su/bin/magisk            /system/bin/magisk
+/system/bin/.ext/magisk   /system/bin/failsafe/magisk
+/system/sd/xbin/magisk    /system/usr/we-need-root/magisk
+/system/xbin/magisk       /system/sbin/magisk
+/vendor/bin/magisk        /cache/magisk
+/data/magisk              /dev/magisk
+```
+
+## magisk典型路径
+
+```
+/sbin/.magisk/
+/data/adb/modules
+/data/adb/modules.shamiko.KSU.KernalSU
+/data/sys.oem_unlock_allowed
+```
+
+## 属性
+
+```
+ro.debuggable
+ro.secure
+ro.build.tags
+```
+
+## 内核接口
+
+```
+/proc/self/mountinfo
+/proc/self/net/unix
+```
+
+## native 内（libRiskStub）
+
+```
+checkbinpath_root     check_magisk_delta
+check_mountid         check_lsxposed
+checkzygisk           check_frida
+check_fart            check_mikrom
+check_novpn           check_blackdex
+acceleration_check
+```
+
+全 Hook 干掉
+
+```text
+[Unfounded] access  /system/bin/su
+[Unfounded] access  /system/xbin/su
+[Unfounded] access  /system/sbin/su
+[Unfounded] access  /sbin/su
+[Unfounded] access  /vendor/bin/su
+[Unfounded] access  /su/bin/su
+...
+```
+
+脚本如下：
+
+```js
+//  Java 层
+// 先看原始结果，再改返回值
+//
+
+var HIT = [
+    /\/su$/, /\/su\/bin\//, /^\/system\/bin\/\.ext\/su$/, /^\/system\/sd\/xbin\/su$/,
+    /^\/system\/bin\/failsafe\/su$/, /^\/system\/usr\/we-need-root/,
+    /superuser/i, /\/sbin\/\.magisk/, /\/data\/adb/, /magisk/i,
+    /shamiko/i, /zygisk/i, /busybox/i
+];
+
+function hit(p) {
+    if (!p) return false;
+    for (var i = 0; i < HIT.length; i++) if (HIT[i].test(p)) return true;
+    return false;
+}
+
+var seen = {};
+function say(tag, msg, detected) {
+    var k = (detected ? 'D|' : 'U|') + tag + msg.replace(/[0-9]+/g, 'N');
+    if (seen[k]) return;
+    seen[k] = 1;
+    console.log((detected ? '[Detected!] ' : '[Unfounded] ') + tag + '  ' + msg);
+}
+
+Java.perform(function () {
+
+    try {
+        var F = Java.use('java.io.File');
+
+        F.exists.implementation = function () {
+            var p = this.getAbsolutePath();
+            var r = this.exists();
+            if (hit(p)) { say('File.exists', p, r); return false; }
+            return r;
+        };
+
+        F.isFile.implementation = function () {
+            var p = this.getAbsolutePath();
+            var r = this.isFile();
+            if (hit(p)) { say('File.isFile', p, r); return false; }
+            return r;
+        };
+
+        F.isDirectory.implementation = function () {
+            var p = this.getAbsolutePath();
+            var r = this.isDirectory();
+            if (hit(p)) { say('File.isDirectory', p, r); return false; }
+            return r;
+        };
+
+        F.canExecute.implementation = function () {
+            var p = this.getAbsolutePath();
+            var r = this.canExecute();
+            if (hit(p)) { say('File.canExecute', p, r); return false; }
+            return r;
+        };
+
+        F.canRead.implementation = function () {
+            var p = this.getAbsolutePath();
+            var r = this.canRead();
+            if (hit(p)) { say('File.canRead', p, r); return false; }
+            return r;
+        };
+
+        [F.listFiles.overload(),
+         F.listFiles.overload('java.io.FileFilter'),
+         F.listFiles.overload('java.io.FilenameFilter')
+        ].forEach(function (ov) {
+            ov.implementation = function () {
+                var p = this.getAbsolutePath();
+                var r = ov.call(this);
+                if (hit(p)) { say('File.listFiles', p, r !== null); return null; }
+                return r;
+            };
+        });
+
+        [F.list.overload(),
+         F.list.overload('java.io.FilenameFilter')
+        ].forEach(function (ov) {
+            ov.implementation = function () {
+                var p = this.getAbsolutePath();
+                var r = ov.call(this);
+                if (hit(p)) { say('File.list', p, r !== null); return null; }
+                return r;
+            };
+        });
+    } catch (e) {
+        console.log('[!] File hook 失败: ' + e);
+    }
+
+    try {
+        var RT = Java.use('java.lang.Runtime');
+        var realExec = RT.exec.overload('java.lang.String');
+
+        realExec.implementation = function (cmd) {
+            if (/\bsu\b|which\s+su/.test(cmd)) {
+                say('Runtime.exec', cmd, true);
+                throw Java.use('java.io.IOException').$new(
+                    'Cannot run program "' + cmd + '": error=2, No such file or directory');
+            }
+            return realExec.call(this, cmd);
+        };
+    } catch (e) {
+        console.log('[!] Runtime.exec hook 失败: ' + e);
+    }
+
+    ['com.scottyab.rootbeer.RootBeer',
+     'com.scottyab.rootbeer.util.Utils'
+    ].forEach(function (cls) {
+        try {
+            var C = Java.use(cls);
+            ['isRooted', 'isRootedWithoutBusyBoxCheck', 'rootedWithRootBeer']
+                .forEach(function (m) {
+                    if (C[m]) {
+                        C[m].implementation = function () {
+                            var r = this[m]();
+                            say('RootBeer.' + m, '', r);
+                            return false;
+                        };
+                    }
+                });
+        } catch (e) { /* 类不存在 */ }
+    });
+
+    console.log('[ok] java armed');
+});
+
+// native 层
+
+var HIT = [
+    /\/su$/, /\/su\/bin\//, /^\/system\/bin\/\.ext\/su$/, /^\/system\/sd\/xbin\/su$/,
+    /^\/system\/bin\/failsafe\/su$/, /^\/system\/usr\/we-need-root/,
+    /superuser/i, /\/sbin\/\.magisk/, /\/data\/adb/, /magisk/i,
+    /shamiko/i, /zygisk/i, /busybox/i
+];
+var PROC_HIT = [/^\/proc\/self\/mountinfo$/, /^\/proc\/self\/net\/unix$/];
+
+function hit(p) {
+    if (!p) return false;
+    for (var i = 0; i < HIT.length; i++) if (HIT[i].test(p)) return true;
+    for (var j = 0; j < PROC_HIT.length; j++) if (PROC_HIT[j].test(p)) return true;
+    return false;
+}
+
+var seen = {};
+function say(tag, msg, detected) {
+    var k = (detected ? 'D|' : 'U|') + tag + msg.replace(/[0-9]+/g, 'N');
+    if (seen[k]) return;
+    seen[k] = 1;
+    console.log((detected ? '[Detected!] ' : '[Unfounded] ') + tag + '  ' + msg);
+}
+
+// ---- 路径类：命中返回 -1 ----
+['open', 'openat', '__openat_2', 'stat', 'lstat', 'fstatat', 'fstatat64',
+ 'access', 'faccessat', 'opendir', 'readlink'
+].forEach(function (n) {
+    var a = null;
+    try { a = Module.getExportByName('libc.so', n); } catch (e) { return; }
+    if (!a) return;
+
+    var idx = (n === 'openat' || n === '__openat_2' ||
+               n === 'fstatat' || n === 'fstatat64') ? 1 : 0;
+
+    Interceptor.attach(a, {
+        onEnter: function (args) {
+            try { this.p = args[idx].readUtf8String(); } catch (e) { this.p = null; }
+        },
+        onLeave: function (ret) {
+            if (!hit(this.p)) return;
+            var raw = ret.toInt32();
+            say(n, this.p, raw >= 0);      // 原值 >=0 说明它本来会测到
+            ret.replace(ptr(-1));
+        }
+    });
+});
+
+// ---- 属性类：改 buffer 内容 ----
+try {
+    var gp = Module.getExportByName(null, '__system_property_get');
+    Interceptor.attach(gp, {
+        onEnter: function (args) {
+            try { this.name = args[0].readCString(); } catch (e) { this.name = null; }
+            this.buf = args[1];
+        },
+        onLeave: function (ret) {
+            if (!this.name) return;
+
+            var v = null;
+            if (this.name === 'ro.debuggable') v = '0';
+            else if (this.name === 'ro.secure') v = '1';
+            else if (this.name === 'ro.build.tags') v = 'release-keys';
+            if (!v) return;
+
+            var s = Memory.allocUtf8String(v);
+            this.buf.writeByteArray(s.readByteArray(v.length + 1));
+            ret.replace(ptr(v.length));
+            say('getprop', this.name + ' -> ' + v, true);
+        }
+    });
+} catch (e) {
+    console.log('[!] __system_property_get 挂不上: ' + e);
+}
+
+console.log('[ok] native armed');
+```
+
+## 硬件信息与指纹
+
+libsecuritylib.so 内部也没去符号
+
+```text
+Java_com_chaoxing_securitylib_napi_CxDevice_getDeviceInfo
+Java_com_chaoxing_securitylib_napi_CxDevice_decryptDeviceInfo
+Java_com_chaoxing_securitylib_napi_SecurityLib_verifyJsSign
+Java_com_chaoxing_securitylib_napi_SecurityLib_webRequestSign
+Java_com_chaoxing_securitylib_napi_SecurityLib_cryptUserAgent
+
+Device::getAndroidId        android_id
+Device::getMediaDrmId       MediaDrm deviceUniqueId
+Device::getPackageInfo      包名 / versionName / versionCode
+Device::getResInfo          屏幕分辨率 / densityDpi / widthPixels / heightPixels
+Device::getSignature        包签名
+
+0x1AF78   _ZN6Device10getResInfoEP7_JNIEnvP8_jobject
+0x1AFA3   _ZN6Device14getPackageInfoEP7_JNIEnvP8_jobject
+0x1B2A7   _ZN6Device12getAndroidIdEP7_JNIEnvP8_jobject
+0x1B2D4   _ZN6Device12getSignatureEP7_JNIEnvP8_jobject
+0x1B301   _ZN6Device13getMediaDrmIdEP7_JNIEnv
+
+分别查了
+android_id          device_id         deviceUniqueId
+mediaDrmId          resolution        densityDpi
+widthPixels         heightPixels      strictRoot
+ro.product.model    ro.product.brand  ro.product.board
+ro.hardware         ro.build.version.release
+ro.build.version.codename
+java/util/UUID      android/media/MediaDrm
+android/provider/Settings$Secure
+
+追踪流：
+SHA256
+_ZN3MD5C2Ev                                    MD5::MD5()
+_ZN3MD5C2EPKvm                                 MD5::MD5(void const*, unsigned long)
+_ZN3MD55finalEv                                MD5::final()
+_ZN3MD56digestEv                               MD5::digest()
+_ZN3MD56updateEPKvm                            MD5::update(void const*, unsigned long)
+_ZN3MD59transformEPKh                          MD5::transform(void const*)
+_ZN3MD516bytesToHexStringEPhm                  MD5::bytesToHexString()
+_Z13base64_encodePKhmb                         base64_encode(uchar const*, ulong, bool)
+_Z13base64_encodeRKNSt6__ndk1...               base64_encode(string const&, bool)
+_Z17base64_encode_pemRKNSt6__ndk1...           base64_encode_pem(string const&)
+_Z13base64_decodeRKNSt6__ndk1...               base64_decode(string const&, bool)
+RSA_private_encrypt     RSA_public_decrypt
+RSA_sign                RSA_verify
+PEM_read_bio_RSAPrivateKey
+PEM_read_bio_RSA_PUBKEY
+RSA_new  RSA_free  RSA_size
+BIO_new_mem_buf  BIO_free_all
+
+dex侧:
+
+classes_01_6584362627.dex    android_id / getDeviceId / getImei
+                             getMeid / getSubscriberId / getMacAddress / getSerial
+classes_02_20ac0b1fb1.dex    OAID / deviceId / android_id
+classes_04_e30456bfb3.dex    小米 IdentifierManager / OAIDBLACK 表名
+classes_06_ae977389f8.dex    OAID / IMEI / MAC / IMSI / getSubscriberId
+classes_09_6ef8f844e6.dex    /oaid/query /oaid_scp/get / DeviceInfo
+classes_10_86fbeb94b0.dex    /oaid_cert/ / OAidError
+classes_11_2c1022ffec.dex    /oaid/query / getImei / DeviceInfo / xingyun 上报
+classes_12_5dcc098c9e.dex    华为 OaidReq / HwTelephonyManager
+
+IMEI          getDeviceId / getImei
+MEID          getMeid
+IMSI          getSubscriberId
+SIM 序列号    getSimSerialNumber
+手机号        getLine1Number
+Serial        Build.SERIAL / getSerial / ro.serialno / ril.serialnumber
+MAC           WifiInfo.getMacAddress
+蓝牙 MAC      bht_mac / blue_tooth_mac
+虚拟网卡      mac_type / virtual_mac_prefix
+Build.*       FINGERPRINT / MODEL / BRAND / MANUFACTURER /
+              DEVICE / PRODUCT / BOARD / HARDWARE
+基站          getCellLocation
+WiFi          SSID / BSSID / IpAddress
+OAID          华为 / 小米 / VIVO / MSA
+
+classes_11 里：
+
+POST https://xingyun.chaoxing.com/app/collect              埋点
+POST https://xingyun.chaoxing.com/app/collect/mobileInfo   设备信息
+
+OAID 单独走：
+
+/oaid/query
+/oaid_scp/get
+/oaid_cert/
+
+友盟           aspect-upush.umeng.com/occa/v1/event/report
+               errnewlog.umeng.com/api/crashsdk/logcollect
+腾讯 Beacon    appsupport.qq.com/cgi-bin/appstage/mstats_batch_report
+百度定位       api.map.baidu.com/lbs_sdkcc/report
+腾讯云活体     v2-auth-api.visioncloudapi.com/idaas/v1/h5/liveness/report_client_log
+魅族推送       norma-external-collect.meizu.com
+
+assets/RiskStub.dex 里：
+
+[getUUID]factorValue==android_id==
+[getUUID]factorValue==drmid==
+[getUUID]factorValue==imei==
+[getUUID]factorValue==mac==
+[getUUID]factorValue==serial==
+```
+
+hook 脚本：
+
+```
+var FAKE = {
+    android_id: 'a1b2c3d4e5f60718',          // 16 位 hex，长度必须对
+    imei:       '867543210123456',            // 15 位，Luhn 校验要过
+    meid:       'A1000012345678',
+    imsi:       '460001234567890',            // 460 = 中国移动
+    simSerial:  '89860012345678901234',
+    line1:      '13800138000',
+    serial:     'SN9A2F3C4D5E6',
+    mac:        '02:00:00:00:00:01',          // 02 开头是本地管理位，合法
+    bssid:      '02:00:00:00:00:02',
+    drmId:      'A1B2C3D4E5F60718293A4B5C6D7E8F90',
+    oaid:       'a1b2c3d4-e5f6-7890-abcd-ef1234567890'
+};
+
+Java.perform(function () {
+    // android_id
+    var S = Java.use('android.provider.Settings$Secure');
+    S.getString.overloads.forEach(function (ov) {
+        ov.implementation = function (res, name) {
+            var r = ov.apply(this, arguments);
+            if (name === 'android_id') return FAKE.android_id;
+            return r;
+        };
+    });
+
+    // IMEI / IMSI / SIM
+    var TM = Java.use('android.telephony.TelephonyManager');
+    var map = {
+        getDeviceId: FAKE.imei, getImei: FAKE.imei, getMeid: FAKE.meid,
+        getSubscriberId: FAKE.imsi, getSimSerialNumber: FAKE.simSerial,
+        getLine1Number: FAKE.line1
+    };
+    Object.keys(map).forEach(function (m) {
+        if (!TM[m]) return;
+        TM[m].overloads.forEach(function (ov) {
+            ov.implementation = function () {
+                ov.apply(this, arguments);
+                return map[m];
+            };
+        });
+    });
+
+    // MAC
+    var W = Java.use('android.net.wifi.WifiInfo');
+    W.getMacAddress.implementation = function () { return FAKE.mac; };
+
+    // DRM ID —— 返回 byte[] 不是 String
+    var MD = Java.use('android.media.MediaDrm');
+    MD.getPropertyByteArray.implementation = function (k) {
+        var r = this.getPropertyByteArray(k);
+        if (k === 'deviceUniqueId') {
+            var arr = [];
+            for (var i = 0; i < FAKE.drmId.length; i += 2) {
+                arr.push(parseInt(FAKE.drmId.substr(i, 2), 16));
+            }
+            return Java.array('byte', arr);
+        }
+        return r;
+    };
+});
+```
