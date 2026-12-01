@@ -572,7 +572,7 @@ if (closeAddr !== null) {
 /data/magisk              /dev/magisk
 ```
 
-## magisk典型路径
+### magisk典型路径
 
 ```
 /sbin/.magisk/
@@ -581,7 +581,7 @@ if (closeAddr !== null) {
 /data/sys.oem_unlock_allowed
 ```
 
-## 属性
+### 属性
 
 ```
 ro.debuggable
@@ -589,14 +589,14 @@ ro.secure
 ro.build.tags
 ```
 
-## 内核接口
+### 内核接口
 
 ```
 /proc/self/mountinfo
 /proc/self/net/unix
 ```
 
-## native 内（libRiskStub）
+### native 内（libRiskStub）
 
 ```
 checkbinpath_root     check_magisk_delta
