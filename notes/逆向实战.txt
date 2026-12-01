@@ -246,7 +246,7 @@ if __name__ == "__main__":
 
 将 Dump 出的 DEX 交给 jadx 观察，非常好，没有少 code_item 不是抽取壳，逻辑也挺完整，那我们尝试重建
 
-先看壳怎么启动，追 XML 看它的 `Application` 切到 `android:name="com.secneo.apkwrapper.AW"`，找他的 `attachbasecontext`，这里涨知识了hhh，以前一直以为第一执行权是`attachbasecontext`，其实第一执行权是 `AppComponentFactory.instantiateClassLoader()`
+先看壳怎么启动，追 XML 看它的 Application 切到 android:name="com.secneo.apkwrapper.AW"，找他的 attachbasecontext，这里涨知识了hhh，以前一直以为第一执行权是attachbasecontext，其实第一执行权是 AppComponentFactory.instantiateClassLoader()
 
 ![broken](../assets/images/chaoxing/image0.png)
 
@@ -366,7 +366,7 @@ if __name__ == '__main__':
 
 那直接去查一下这个so，闹麻了字符串都不加密，直接查 验证失败 就行
 
-找到`Java_com_chaoxing_libencrypt_Encrypt_native_1init`，分析一下逻辑，改一下跳转条件，回去再试一下，成功了
+找到Java_com_chaoxing_libencrypt_Encrypt_native_1init，分析一下逻辑，改一下跳转条件，回去再试一下，成功了
 
 ## 过frida保护
 
