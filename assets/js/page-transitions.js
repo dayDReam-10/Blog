@@ -35,7 +35,7 @@
         const link = event.target.closest('a[href]');
         if (!link || link.hasAttribute('download') || (link.target && link.target !== '_self')) return;
         const url = new URL(link.href, location.href);
-        if (url.origin !== location.origin || !/\/(?:index|Project)\.html$/.test(url.pathname)) return;
+        if (url.origin !== location.origin || !/\/(?:index|Project|Friends)\.html$/.test(url.pathname)) return;
         if (url.pathname === location.pathname && url.search === location.search) return;
         const rect = link.getBoundingClientRect();
         try {

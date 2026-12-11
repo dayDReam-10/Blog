@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="DayDReam 的友情链接">
+    <title>Friends | DayDReam</title>
+    <link rel="icon" href="./assets/images/cy.png" type="image/x-icon">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;700;900&family=Fira+Code:wght@400;500;700&family=Noto+Serif+SC:wght@400;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="assets/css/projects.css">
+    <link rel="stylesheet" href="assets/css/navigation.css">
+    <link rel="stylesheet" href="assets/css/friends.css">
+    <script src="assets/js/page-transitions.js"></script>
+    <script src="assets/js/friends.js"></script>
+    <script src="assets/js/theme.js" defer></script>
+</head>
+<body data-theme="light">
+    <canvas class="friends-rain" id="ambient-rain" aria-hidden="true"></canvas>
+    <nav id="navbar">
+        <div class="nav-left">
+            <a href="index.html" class="nav-brand">DAYDREAM</a>
+            <a href="index.html" class="view-projects-btn">HOME</a>
+            <a href="Project.html" class="view-projects-btn">BLOG</a>
+        </div>
+        <div class="theme-switch-wrapper" id="theme-toggle" role="button" tabindex="0" aria-label="切换日夜模式">
+            <div class="theme-switch-thumb">
+                <svg class="icon-sun" viewBox="0 0 24 24" style="display:block" xmlns="http://www.w3.org/2000/svg">
+                    <circle cx="12" cy="12" r="5" fill="#FFD600"/>
+                    <g stroke="#FFD600" stroke-width="2"><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.22 4.22l2.12 2.12M17.66 17.66l2.12 2.12M4.22 19.78l2.12-2.12M17.66 6.34l2.12-2.12"/></g>
+                </svg>
+                <svg class="icon-moon" viewBox="0 0 24 24" style="display:none" xmlns="http://www.w3.org/2000/svg">
+                    <path d="M21 15.5A9 9 0 1 1 12 3a7 7 0 0 0 9 12.5z" fill="#fff"/>
+                    <circle cx="17.5" cy="7.5" r="1.2" fill="#58a6ff"/><circle cx="15.2" cy="5.8" r=".5" fill="#58a6ff"/><circle cx="19" cy="10" r=".6" fill="#58a6ff"/>
+                </svg>
+            </div>
+        </div>
+    </nav>
+    <main class="friends-page">
+        <header class="friends-heading">
+            <p class="friends-eyebrow">my friends</p>
+            <h1>Friends</h1>
+            <p class="friends-intro">一些于我而言重要的朋友、有趣的人和他们的小站</p>
+        </header>
+        <section class="friends-grid" aria-label="友情链接">
+            <a class="friend-card" href="https://kdrefrain.top/" target="_blank" rel="noopener noreferrer">
+                <img class="friend-avatar" src="assets/images/friends/kdrefrain.png" alt="">
+                <span class="friend-copy"><span class="friend-name">kdrefrain</span><span class="friend-description">一位算法小高手</span></span>
+                <span class="friend-domain">kdrefrain.top</span>
+            </a>
+            <a class="friend-card" href="https://tookiii.me/" target="_blank" rel="noopener noreferrer">
+                <img class="friend-avatar" src="assets/images/friends/tooki.png" alt="">
+                <span class="friend-copy"><span class="friend-name">Tooki</span><span class="friend-description">逆向大佬 Tooki</span></span>
+                <span class="friend-domain">tookiii.me</span>
+            </a>
+            <a class="friend-card" href="https://www.ssean.cn/" target="_blank" rel="noopener noreferrer">
+                <img class="friend-avatar" src="assets/images/friends/ssean.png" alt="">
+                <span class="friend-copy"><span class="friend-name">ssean</span><span class="friend-description">全能小高手</span></span>
+                <span class="friend-domain">www.ssean.cn</span>
+            </a>
+        </section>
+    </main>
+    <script src="assets/js/ambient-rain.js"></script>
+</body>
+</html>

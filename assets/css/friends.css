@@ -1,0 +1,121 @@
+.friends-rain {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+}
+.friends-page {
+    position: relative;
+    z-index: 1;
+    width: min(1160px, calc(100% - 48px));
+    margin: 150px auto 96px;
+}
+.friends-heading { margin-bottom: 34px; }
+.friends-eyebrow {
+    margin: 0 0 10px;
+    color: var(--accent-color);
+    font: 500 .68rem/1.6 'Fira Code', monospace;
+    letter-spacing: .2em;
+}
+.friends-heading h1 {
+    margin: 0;
+    color: var(--main-text);
+    font-size: clamp(2rem, 5vw, 3rem);
+    font-weight: 700;
+    line-height: 1.2;
+}
+.friends-intro { margin: 12px 0 0; color: var(--meta-text); font-size: .95rem; }
+.friends-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 24px;
+}
+.friend-card {
+    overflow: hidden;
+    --entry-delay: 0ms;
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    min-height: 92px;
+    gap: 16px;
+    padding: 14px 18px;
+    color: var(--main-text);
+    text-decoration: none;
+    background: color-mix(in srgb, var(--glass-bg) 46%, transparent);
+    border: 1px solid var(--glass-border);
+    border-radius: 7px;
+    transition: border-color .2s ease, background-color .2s ease, transform .2s ease;
+}
+.friend-card:hover {
+    border-color: color-mix(in srgb, var(--accent-color) 55%, var(--glass-border));
+    background: color-mix(in srgb, var(--glass-bg) 74%, transparent);
+    transform: translateY(-2px);
+}
+.friend-avatar {
+    width: 48px;
+    height: 48px;
+    flex: 0 0 48px;
+    border-radius: 50%;
+    object-fit: cover;
+    background: var(--toggle-bg);
+}
+.friend-copy { display: flex; flex: 1; flex-direction: column; min-width: 0; gap: 3px; }
+.friend-name { font-size: 1.05rem; font-weight: 500; }
+.friend-description {
+    overflow: hidden;
+    color: var(--meta-text);
+    font-size: .9rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.friend-domain {
+    flex: 0 1 auto;
+    max-width: 38%;
+    overflow: hidden;
+    color: var(--meta-text);
+    font: .78rem/1.5 'Fira Code', monospace;
+    text-align: right;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.friend-card:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 3px; }
+.friend-card:nth-child(2) { --entry-delay: 90ms; }
+.friend-card:nth-child(3) { --entry-delay: 180ms; }
+.friend-card:nth-child(4) { --entry-delay: 270ms; }
+@keyframes friend-rise {
+    from { opacity: 0; transform: translateY(36px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+@keyframes friend-unfold {
+    from { opacity: 0; clip-path: inset(0 100% 0 0); transform: translateX(-14px); }
+    to { opacity: 1; clip-path: inset(0 0 0 0); transform: translateX(0); }
+}
+@media (prefers-reduced-motion: no-preference) {
+    .friends-entry-pending .friend-avatar,
+    .friends-entry-pending .friend-domain,
+    .friends-entry-pending .friend-copy { opacity: 0; }
+    .friends-entry-running .friend-avatar,
+    .friends-entry-running .friend-domain {
+        animation: friend-rise 950ms cubic-bezier(.22, 1, .36, 1) var(--entry-delay) both;
+    }
+    .friends-entry-running .friend-copy {
+        animation: friend-unfold 950ms cubic-bezier(.22, 1, .36, 1) calc(var(--entry-delay) + 280ms) both;
+    }
+}
+@media (max-width: 760px) {
+    .friends-page { width: min(560px, calc(100% - 32px)); margin-top: 116px; }
+    .friends-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+}
+@media (max-width: 440px) {
+    .friend-card { gap: 11px; padding: 12px; }
+    .friend-avatar { width: 42px; height: 42px; flex-basis: 42px; }
+    .friend-domain { max-width: 34%; font-size: .67rem; }
+    .friend-name { font-size: .96rem; }
+    .friend-description { font-size: .8rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .friend-card { transition: none; }
+    .friend-card:hover { transform: none; }
+}
