@@ -225,10 +225,19 @@
 }
 @media (max-width: 1000px) {
     .main-grid { grid-template-columns: minmax(0, 1fr); gap: 36px; }
-    .tags-rail { position: static; padding: 0; }
+    .tags-rail { position: static; width: auto; padding: 0; }
     .tags-rail h2 { padding-left: 0; margin-bottom: 10px; }
     .tags-rail-list { display: flex; flex-wrap: wrap; gap: 12px 24px; border-left: 0; border-bottom: 1px solid var(--glass-border); padding: 0 0 14px; }
     .tags-rail-list li { padding: 0; font-size: .8rem; gap: 8px; }
+    .main-grid > .profile-card-wrapper { width: 100%; }
+    .main-grid > .profile-card-wrapper .profile-sidebar { padding: 8px 0 16px !important; gap: 6px !important; }
+    .main-grid > .profile-card-wrapper .profile-sidebar > div:first-child { width: 76px !important; height: 76px !important; }
+    .main-grid > .profile-card-wrapper .profile-sidebar h2 { font-size: 1.4rem !important; }
+    .main-grid > .profile-card-wrapper .profile-sidebar p { font-size: .68rem !important; letter-spacing: .3px !important; }
+    .main-grid > .profile-card-wrapper .profile-socials { margin: 2px 0; padding: 4px 0; }
+    .main-grid > .profile-card-wrapper .profile-sidebar > button { width: min(280px, 85%) !important; margin-top: 2px !important; }
+    .tags-rail-list { gap: 8px 16px; }
+    .tags-rail-list button { gap: 7px; margin-left: 0; min-height: 40px; padding: 6px; }
 }
 @media (max-width: 600px) {
     .article-row { gap: 16px; padding: 24px 0; }

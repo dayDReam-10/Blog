@@ -109,11 +109,34 @@
     .friends-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
 }
 @media (max-width: 440px) {
-    .friend-card { gap: 11px; padding: 12px; }
-    .friend-avatar { width: 42px; height: 42px; flex-basis: 42px; }
-    .friend-domain { max-width: 34%; font-size: .67rem; }
+    .friend-card {
+        display: grid;
+        grid-template-columns: 42px minmax(0, 1fr);
+        grid-template-areas: "avatar copy" "avatar domain";
+        align-content: center;
+        align-items: center;
+        gap: 3px 12px;
+        min-height: 82px;
+        padding: 12px;
+    }
+    .friend-avatar { grid-area: avatar; width: 42px; height: 42px; }
+    .friend-copy { grid-area: copy; }
+    .friend-domain {
+        grid-area: domain;
+        justify-self: start;
+        max-width: 100%;
+        text-align: left;
+        font-size: .65rem;
+    }
     .friend-name { font-size: .96rem; }
-    .friend-description { font-size: .8rem; }
+    .friend-description {
+        font-size: .8rem;
+        line-height: 1.5;
+        white-space: normal;
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+    }
 }
 @media (prefers-reduced-motion: reduce) {
     .friend-card { transition: none; }

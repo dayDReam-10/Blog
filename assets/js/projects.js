@@ -1,5 +1,17 @@
 (() => {
     'use strict';
+    const profile = document.querySelector('.profile-card-wrapper');
+    const sidebar = document.querySelector('.sidebar-right');
+    const layout = document.querySelector('.main-grid');
+    const rail = document.querySelector('.tags-rail');
+    const compactLayout = window.matchMedia('(max-width: 1000px)');
+    const placeProfile = () => {
+        if (!profile || !sidebar || !layout || !rail) return;
+        if (compactLayout.matches) layout.insertBefore(profile, rail);
+        else sidebar.prepend(profile);
+    };
+    placeProfile();
+    compactLayout.addEventListener('change', placeProfile);
 
     const list = document.getElementById('reading-list');
     const empty = document.getElementById('reading-empty');
