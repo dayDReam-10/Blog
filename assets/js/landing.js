@@ -26,10 +26,12 @@
     motion.addEventListener('change', () => move(0, 0));
     const controls = document.querySelector('.tilt-controls');
     const toggle = document.getElementById('tilt-toggle');
+    const toggleLabel = toggle.querySelector('.tilt-button-label');
     const calibrate = document.getElementById('tilt-calibrate');
     const status = document.getElementById('tilt-status');
     const reduced = matchMedia('(prefers-reduced-motion: reduce)');
     const touch = matchMedia('(pointer: coarse)');
+    const compact = matchMedia('(max-width: 760px)');
     let enabled = false, requesting = false, baseline = null, sensorTimer = null;
     const delta = (angle, origin) => ((angle - origin + 540) % 360) - 180;
     const clamp = value => Math.max(-14, Math.min(14, value));
@@ -40,7 +42,7 @@
         delete document.body.dataset.tiltActive;
         baseline = null;
         toggle.setAttribute('aria-pressed', 'false');
-        toggle.textContent = '开启倾斜视差';
+        toggleLabel.textContent = '开启倾斜视差';
         calibrate.hidden = true;
         status.textContent = message;
         move(0, 0);
@@ -64,12 +66,18 @@
         sensorTimer = setTimeout(() => stopTilt('未收到传感器数据，请检查浏览器权限'), 7000);
     };
     const refreshControls = () => {
-        controls.hidden = !touch.matches || reduced.matches || !('DeviceOrientationEvent' in window);
+        // Some mobile webviews report a fine/no pointer or hide the sensor API
+        // until a user gesture. Keep the discoverable control visible by viewport.
+        controls.hidden = reduced.matches;
         if (controls.hidden && enabled) stopTilt();
     };
     toggle.addEventListener('click', async () => {
         if (enabled) { stopTilt(); return; }
         if (requesting || reduced.matches) return;
+        if (!('DeviceOrientationEvent' in window)) {
+            status.textContent = '此浏览器不支持方向传感器，请用手机系统浏览器打开';
+            return;
+        }
         if (!window.isSecureContext) {
             status.textContent = '请使用 HTTPS 网站开启倾斜视差';
             return;
@@ -82,12 +90,12 @@
                 status.textContent = '未获得权限，背景保持静止';
                 return;
             }
-            if (reduced.matches || !touch.matches) return;
+            if (reduced.matches || (!touch.matches && !compact.matches)) return;
             enabled = true;
             baseline = null;
             document.body.dataset.tiltActive = '';
             toggle.setAttribute('aria-pressed', 'true');
-            toggle.textContent = '关闭倾斜视差';
+            toggleLabel.textContent = '关闭倾斜视差';
             calibrate.hidden = false;
             status.textContent = '保持自然握姿，正在校准…';
             window.addEventListener('deviceorientation', orient, { passive: true });
