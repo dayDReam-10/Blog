@@ -27,14 +27,13 @@
     const controls = document.querySelector('.tilt-controls');
     const toggle = document.getElementById('tilt-toggle');
     const toggleLabel = toggle.querySelector('.tilt-button-label');
-    const calibrate = document.getElementById('tilt-calibrate');
     const status = document.getElementById('tilt-status');
     const reduced = matchMedia('(prefers-reduced-motion: reduce)');
     const touch = matchMedia('(pointer: coarse)');
     const compact = matchMedia('(max-width: 760px)');
     let enabled = false, requesting = false, baseline = null, sensorTimer = null;
     const delta = (angle, origin) => ((angle - origin + 540) % 360) - 180;
-    const clamp = value => Math.max(-14, Math.min(14, value));
+    const clamp = value => Math.max(-28, Math.min(28, value));
     const stopTilt = (message = '') => {
         enabled = false;
         clearTimeout(sensorTimer);
@@ -43,7 +42,6 @@
         baseline = null;
         toggle.setAttribute('aria-pressed', 'false');
         toggleLabel.textContent = '开启倾斜视差';
-        calibrate.hidden = true;
         status.textContent = message;
         move(0, 0);
     };
@@ -58,8 +56,8 @@
         const angle = (screen.orientation?.angle ?? window.orientation ?? 0) * Math.PI / 180;
         const horizontal = delta(event.gamma, baseline.gamma);
         const vertical = delta(event.beta, baseline.beta);
-        move(clamp(-(horizontal * Math.cos(angle) + vertical * Math.sin(angle)) * .6),
-            clamp(-(vertical * Math.cos(angle) - horizontal * Math.sin(angle)) * .6));
+        move(clamp(-(horizontal * Math.cos(angle) + vertical * Math.sin(angle)) * 1.1),
+            clamp(-(vertical * Math.cos(angle) - horizontal * Math.sin(angle)) * 1.1));
     };
     const armTimeout = () => {
         clearTimeout(sensorTimer);
@@ -96,7 +94,6 @@
             document.body.dataset.tiltActive = '';
             toggle.setAttribute('aria-pressed', 'true');
             toggleLabel.textContent = '关闭倾斜视差';
-            calibrate.hidden = false;
             status.textContent = '保持自然握姿，正在校准…';
             window.addEventListener('deviceorientation', orient, { passive: true });
             armTimeout();
@@ -106,12 +103,6 @@
             requesting = false;
             toggle.disabled = false;
         }
-    });
-    calibrate.addEventListener('click', () => {
-        baseline = null;
-        move(0, 0);
-        status.textContent = '保持自然握姿，正在校准…';
-        armTimeout();
     });
     screen.orientation?.addEventListener('change', () => { baseline = null; move(0, 0); });
     document.addEventListener('visibilitychange', () => {
