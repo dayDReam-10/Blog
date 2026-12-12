@@ -61,21 +61,42 @@ body > nav a:focus-visible, #theme-toggle:focus-visible { outline: 2px solid #58
 ::view-transition-old(root) { z-index: 1; }
 ::view-transition-new(root) { z-index: 2; }
 @media (max-width: 700px) {
-    body > nav .nav-left { gap: 8px !important; }
-    body > nav, body > nav.landing-nav, body > nav.scrolled { height: 72px; padding: 0 1rem; }
-    body > nav .nav-brand { font-size: 1rem; letter-spacing: 3px; }
-    body > nav .view-projects-btn { margin: 0 0 0 .55rem; padding: 6px 8px; font-size: .65rem; letter-spacing: 1px; }
-    body > nav .view-projects-btn:hover { letter-spacing: 2px; }
-    body > nav .theme-switch, body > nav .theme-switch-wrapper { flex-shrink: 0; transform: scale(.9); transform-origin: right center; }
-}
-@media (max-width: 400px) {
-    body > nav .nav-left { gap: 0 !important; min-width: 0; }
-    body > nav .nav-brand { font-size: .62rem !important; letter-spacing: .2px !important; }
-    body > nav .view-projects-btn { margin: 0 1px !important; padding: 4px 1px !important; font-size: .42rem !important; letter-spacing: 0 !important; }
-    body > nav .view-projects-btn::before, body > nav .view-projects-btn::after { width: 5px; height: 5px; }
-    body > nav .view-projects-btn::before { left: 0; }
-    body > nav .view-projects-btn::after { right: 0; }
-    body > nav .theme-switch, body > nav .theme-switch-wrapper { transform: scale(.78); }
+    body > nav, body > nav.landing-nav, body > nav.scrolled {
+        height: 116px;
+        padding: 12px 22px;
+        align-items: flex-start;
+    }
+    body > nav .nav-left {
+        display: grid !important;
+        grid-template-columns: max-content max-content;
+        align-items: center;
+        column-gap: 26px !important;
+        row-gap: 8px !important;
+        min-width: 0;
+    }
+    body > nav .nav-brand {
+        grid-column: 1 / -1;
+        font-size: 1rem;
+        letter-spacing: 2.5px;
+        line-height: 30px;
+    }
+    body > nav .view-projects-btn {
+        margin: 0;
+        padding: 8px 12px;
+        font-size: .75rem;
+        letter-spacing: 1px;
+        line-height: 24px;
+        white-space: nowrap;
+        transition: color .2s ease;
+    }
+    body > nav .view-projects-btn:hover { letter-spacing: 1px; }
+    body > nav .theme-switch, body > nav .theme-switch-wrapper {
+        margin-top: 0;
+        flex-shrink: 0;
+        transform: none;
+    }
+    .main-grid { margin-top: 144px; }
+    .friends-page { margin-top: 148px; }
 }
 @media (prefers-reduced-motion: reduce) {
     @view-transition { navigation: none; }

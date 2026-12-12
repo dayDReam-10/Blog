@@ -187,6 +187,7 @@ body[data-theme="dark"] {
     .landing-background { transform: none; will-change: auto; }
 }
 body[data-tilt-active] .landing-background {
+    inset: -64px;
     transform: translate3d(var(--background-x, 0px), var(--background-y, 0px), 0);
     will-change: transform;
 }

@@ -33,7 +33,7 @@
     const compact = matchMedia('(max-width: 760px)');
     let enabled = false, requesting = false, baseline = null, sensorTimer = null;
     const delta = (angle, origin) => ((angle - origin + 540) % 360) - 180;
-    const clamp = value => Math.max(-28, Math.min(28, value));
+    const clamp = value => Math.max(-44, Math.min(44, value));
     const stopTilt = (message = '') => {
         enabled = false;
         clearTimeout(sensorTimer);
@@ -56,8 +56,8 @@
         const angle = (screen.orientation?.angle ?? window.orientation ?? 0) * Math.PI / 180;
         const horizontal = delta(event.gamma, baseline.gamma);
         const vertical = delta(event.beta, baseline.beta);
-        move(clamp(-(horizontal * Math.cos(angle) + vertical * Math.sin(angle)) * 1.1),
-            clamp(-(vertical * Math.cos(angle) - horizontal * Math.sin(angle)) * 1.1));
+        move(clamp(-(horizontal * Math.cos(angle) + vertical * Math.sin(angle)) * 1.6),
+            clamp(-(vertical * Math.cos(angle) - horizontal * Math.sin(angle)) * 1.6));
     };
     const armTimeout = () => {
         clearTimeout(sensorTimer);
