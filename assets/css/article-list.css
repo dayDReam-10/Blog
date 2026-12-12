@@ -231,7 +231,7 @@
     .tags-rail-list li { padding: 0; font-size: .8rem; gap: 8px; }
     .main-grid > .profile-card-wrapper { width: 100%; }
     .main-grid > .profile-card-wrapper .profile-sidebar { padding: 8px 0 16px !important; gap: 6px !important; }
-    .main-grid > .profile-card-wrapper .profile-sidebar > div:first-child { width: 76px !important; height: 76px !important; }
+    .main-grid > .profile-card-wrapper .profile-sidebar > div:first-child { width: 92px !important; height: 92px !important; }
     .main-grid > .profile-card-wrapper .profile-sidebar h2 { font-size: 1.4rem !important; }
     .main-grid > .profile-card-wrapper .profile-sidebar p { font-size: .68rem !important; letter-spacing: .3px !important; }
     .main-grid > .profile-card-wrapper .profile-socials { margin: 2px 0; padding: 4px 0; }

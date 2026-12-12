@@ -69,9 +69,12 @@ body > nav a:focus-visible, #theme-toggle:focus-visible { outline: 2px solid #58
     body > nav .theme-switch, body > nav .theme-switch-wrapper { flex-shrink: 0; transform: scale(.9); transform-origin: right center; }
 }
 @media (max-width: 400px) {
-    body > nav .nav-left { gap: 0 !important; }
-    body > nav .nav-brand { font-size: .72rem; letter-spacing: .5px; }
-    body > nav .view-projects-btn { margin-left: 0; padding: 5px 2px; font-size: .5rem; letter-spacing: .25px; }
+    body > nav .nav-left { gap: 0 !important; min-width: 0; }
+    body > nav .nav-brand { font-size: .62rem !important; letter-spacing: .2px !important; }
+    body > nav .view-projects-btn { margin: 0 1px !important; padding: 4px 1px !important; font-size: .42rem !important; letter-spacing: 0 !important; }
+    body > nav .view-projects-btn::before, body > nav .view-projects-btn::after { width: 5px; height: 5px; }
+    body > nav .view-projects-btn::before { left: 0; }
+    body > nav .view-projects-btn::after { right: 0; }
     body > nav .theme-switch, body > nav .theme-switch-wrapper { transform: scale(.78); }
 }
 @media (prefers-reduced-motion: reduce) {
