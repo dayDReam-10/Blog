@@ -236,7 +236,7 @@
         "idDate":  "20261202-Re"
     },
     {
-        "title":  "从 DEX 到 ART 安卓逆向第一堂课",
+        "title":  "安卓逆向第一堂课--从 DEX 到 ART ",
         "datetime":  "2026.12.12 / 12:00",
         "status":  "Reverse Engineering",
         "color":  "#ff5500",
