@@ -1,0 +1,563 @@
+Title: 从 DEX 到 ART 安卓逆向第一堂课
+DateTime: 2026.12.12 / 12:00
+Id: 20261212-Re
+Order: 21
+Status: Reverse Engineering
+Color: #ff5500
+Summary: 怎么从 DEX 到 ART 内的实例？本文讲解了 ART 的加载与链接机制 通过对 ART 内部结构的分析，理解 Java 类的加载、链接、初始化和实例化过程
+---
+# 从 DEX 到 ART
+
+Java 方法的生命周期与 ART 运行机制
+
+在 Android 的 ART 运行时中，从静态磁盘文件到一个可执行的方法调用，系统建立了一套严谨的加载与链接机制 一个普通的 Java 类，需经历以下七个核心阶段，才能最终转化为 CPU 可执行的指令流：
+
+阶段一：静态 DEX 文件（磁盘存储）
+classes.dex 作为符合规范静态二进制文件，内部存储了类的声明结构与 Dalvik 字节码 此时，数据仅存在于文件系统中，不具备被 CPU 直接执行的条件
+
+阶段二：DexFile 映射（内存视图构建）
+当代码首次引用目标类时，ClassLoader 触发加载流程 ART 底层通过 mmap 系统调用将 DEX 文件映射至进程地址空间，并构建 DexFile 对象 此时，ART 获得了对静态数据的只读访问视图，但类本身尚未在内存中建立
+
+阶段三：分配 mirror::Class（类骨架构建）
+ART 的 ClassLinker 在托管堆中分配一个 mirror::Class 对象，用于代表该 Java 类的运行时实体 此时它只是一个空壳，仅包含基础元数据（如类名、父类引用），尚未填充具体的成员信息
+
+阶段四：加载类声明（LoadClass）
+ClassLinker 解析 DexFile 中的 class_data_item，将该类的字段清单与方法清单（包含数量与访问标志）填入 mirror::Class 的元数据中 此时，类结构已具备逻辑上的完整性，但方法尚不具备执行实体
+
+阶段五：链接与 ArtMethod 生成（LinkClass）
+ART 为类中的每一个方法分配 ArtMethod 结构体（存放于 LinearAlloc 原生分配区），并初始化其执行入口 entry_point_from_quick_compiled_code_ 若该方法未被 AOT 编译，入口指向解释器；若存在 OAT 机器码，入口指向机器码地址 至此，类具备了被调用的前提条件
+
+阶段六：类初始化（Class Initialization）
+在类被实例化之前，ART 执行 clinit 静态代码块，完成静态字段的赋值操作，并将类状态推进至初始化完成
+
+阶段七：实例化与方法调用（Instance & Invocation）
+当执行 new User() 时，Heap 在托管内存区（如 RegionSpace）分配对象内存 对象头（Object Header）被初始化，其 klass_字段指向阶段五中建好的 mirror::Class 随后调用构造器 init 完成字段赋值
+当调用对象方法时，ART 通过对象头的 klass_ 定位类结构，经由 vtable（虚函数表）索引取到对应的 ArtMethod，读取其 entry_point 指针，最终将控制权移交至解释器或机器码执行
+
+## 从 `new User()` 到实例诞生
+
+先熟悉一下 `ArtMethod` `mirror::class` 对象头;
+
+```java
+// Conceptual layout of ArtMethod (art/runtime/art_method.h).
+// Field order and presence vary by Android version — always verify against the
+// source for the release you are testing.
+class ArtMethod {
+  // The class that declares this method. A GC root, so the GC keeps it alive.
+  GcRoot<mirror::Class> declaring_class_;
+
+  // Java access flags (public/private/static/final/native/synchronized...)
+  // PLUS ART-internal bits in the high range.
+  std::atomic<std::uint32_t> access_flags_;
+
+  // Index of this method in its DEX file's method_ids table.
+  uint32_t dex_method_index_;
+
+  // Index into the declaring class's vtable (virtual) or IMT (interface).
+  uint16_t method_index_;
+
+  union {
+    uint16_t hotness_count_;        // JIT invocation counter
+    uint16_t imt_index_;            // interface method table index
+  };
+
+  struct PtrSizedFields {
+    // For native methods: the JNI function pointer or a registration stub.
+    // For others: profiling info, or the resolved-methods array.
+    void* data_;
+
+    // *** THE FIELD THAT MATTERS ***
+    // Where execution goes when this method is called.
+    void* entry_point_from_quick_compiled_code_;
+  } ptr_sized_fields_;
+};
+
+// art/runtime/mirror/class.h (字段顺序和存在性因 Android 版本而异)
+class MANAGED Class final : public Object {
+ public:
+  // 父类，如果是 java.lang.Object 或基本类型则为 NULL
+  HeapReference<Class> super_class_;
+
+  // 类加载器，Bootstrap ClassLoader 为 NULL
+  HeapReference<ClassLoader> class_loader_;
+
+  // 直接方法 (static, private, <init>) 的 ArtMethod 数组
+  ObjectArray<ArtMethod>* direct_methods_;
+
+  // 虚方法 (可被覆写) 的 ArtMethod 数组
+  ObjectArray<ArtMethod>* virtual_methods_;
+
+  // 虚函数表 (vtable)，用于 invoke-virtual 调度
+  ObjectArray<ArtMethod>* vtable_;
+
+  // 接口方法表，用于 interface 调度
+  ObjectArray<IfTable>* iftable_;
+
+  // 实例字段信息
+  ObjectArray<Field>* ifields_;
+
+  // 静态字段信息
+  ObjectArray<Field>* sfields_;
+
+  // 类的状态 (loaded, linking, initialized...)
+  Status status_;
+
+  // 实例对象在堆上需要占用的总字节数
+  size_t object_size_;
+
+  // 访问标志 (public, private, final...)
+  uint32_t access_flags_;
+
+  // 方法区其他重要字段...
+  // 指向 DexCache，缓存解析结果
+  HeapReference<DexCache> dex_cache_;
+  // 类名描述符，如 "Lcom/example/User;"
+  HeapReference<String> name_;
+};
+// art/runtime/mirror/object.h
+class MANAGED Object {
+ public:
+  // 1. 类型指针：指向该对象所属类的 mirror::Class
+  // HeapReference 在 64 位系统（开启压缩）下占 4 字节
+  HeapReference<Class> klass_;
+
+  // 2. 监控/同步字 (Monitor / Lock Word)
+  // 这是一个多用途字段，占 4 字节
+  uint32_t monitor_;
+};
+```
+
+举例：
+
+```java
+public class Player {
+    // 1. 引用类型属性
+    String name;      // 引用
+    Object equipment; // 引用
+
+    // 2. 基本类型属性（注意大小和对齐）
+    int hp;           // 4 字节
+    boolean isAlive;  // 1 字节
+    long exp;         // 8 字节
+
+    // 3. 实例方法（虚方法，可以被 override）
+    public void attack() {
+        System.out.println(name + " 发起攻击！");
+    }
+
+    public int getHp() {
+        return hp;
+    }
+
+    // 4. 静态方法（属于类，不属于实例）
+    public static void reset() {
+        System.out.println("重置游戏");
+    }
+}
+```
+
+```text
+Player 实例内存 (共 32 字节)
+├── 对象头 (mirror::Object，共 8 字节)
+│   ├── klass_  ──────────────→ Player 的 mirror::Class (4字节)
+│   └── monitor_              (4字节，锁状态/哈希)
+│
+└── 实例字段 (共 24 字节，ART 底层重排后的真实顺序)
+    ├── name        (4字节，引用类型排最前，指向 String 对象)
+    ├── equipment   (4字节，引用类型紧随其后，指向 Object 对象)
+    ├── exp         (8字节，long 类型)
+    ├── hp          (4字节，int 类型)
+    ├── isAlive     (1字节，boolean 类型)
+    └── padding     (3字节，纯占位填充，凑齐 8 字节对齐)
+
+Player 的 mirror::Class (类模板)
+├── 对象头 (它自己也是一个 Java 对象)
+│   ├── klass_  ──────────────→ java.lang.Class 的 mirror::Class
+│   └── monitor_
+│
+├── ifields_        ──────────→ 实例字段描述表 (ArtField 数组)
+│                               ├── [0] ArtField: name      (offset = 0x08)
+│                               ├── [1] ArtField: equipment (offset = 0x0C)
+│                               ├── [2] ArtField: exp       (offset = 0x10)
+│                               ├── [3] ArtField: hp        (offset = 0x18)
+│                               └── [4] ArtField: isAlive   (offset = 0x1C)
+│
+├── vtable_         ──────────→ 虚函数表 (存放可被子类重写的方法)
+│                               ├── [0] Object.equals   的 ArtMethod
+│                               ├── [1] Object.hashCode 的 ArtMethod
+│                               ├── [2] Player.attack   的 ArtMethod 
+│                               └── [3] Player.getHp    的 ArtMethod 
+│
+└── direct_methods_ ──────────→ 直接方法表 (静态方法、构造器、私有方法)
+                                ├── [0] Player.<init> (构造器) 的 ArtMethod
+                                └── [1] Player.reset  (静态方法) 的 ArtMethod 
+
+Player.attack 的 ArtMethod (实例方法，位于 vtable_[2])
+├── declaring_class_            ──→ 指回 Player 的 mirror::Class (反向指针)
+├── access_flags_               ──→ 0x00000001 (标记为 public，非 static)
+├── dex_method_index_           ──→ 42 (在 DEX 文件 method_ids 表中的索引)
+├── method_index_               ──→ 2 (在 vtable 里的槽位号)
+├── hotness_count_ / imt_index_ ──→ 0 (JIT 热度计数或接口表索引)
+└── ptr_sized_fields_ (指针字段)
+    ├── data_                   ──→ 0x00000000 (非 native 方法，这里通常存 ProfilingInfo)
+    └── entry_point_from_quick_compiled_code_ 
+                                ──→ 0x7F998800 (核心：指向解释器桥 art_quick_to_interpreter_bridge)
+                                    (如果被 JIT 编译过，这里就指向 JIT code cache 的机器码地址)
+
+
+Player.reset 的 ArtMethod (静态方法，位于 direct_methods_[1])
+├── declaring_class_            ──→ 指回 Player 的 mirror::Class
+├── access_flags_               ──→ 0x00000009 (标记为 public + static)
+├── dex_method_index_           ──→ 43 (在 DEX 文件 method_ids 表中的索引)
+├── method_index_               ──→ 0 (静态方法不在 vtable 里，所以索引无实际意义)
+├── hotness_count_ / imt_index_ ──→ 0
+└── ptr_sized_fields_
+    ├── data_                   ──→ 0x00000000 (非 native 方法)
+    └── entry_point_from_quick_compiled_code_ 
+                                ──→ 0x7F998800 (同样指向解释器入口)
+```
+
+### `new-instance` 与类型解析
+
+当我们执行 `new User()` 时，字节码指令是 `new-instance v0, Lcom/example/User;`
+
+由于 `User` 类尚未加载，解释器必须先在当前上下文（`ClassLoader`）中解析这个类
+
+**1. 解释器指令分发**
+
+```cpp
+// 源码参考：art/runtime/interpreter/interpreter_switch_impl-inl.h
+// 这是 ART 解释器主循环中的一个 Case 分支，处理 DEX 中的 NEW_INSTANCE 指令
+HANDLE_INSTRUCTION(NEW_INSTANCE) {
+  // 1. 读取指令操作数
+  // new-instance 的指令格式是 21c (2个 16-bit 字) 这里获取类型在 DEX 中的索引 
+  // 比如 type_index 可能是 105，对应 Dex 常量池里的 "Lcom/example/User;"
+  uint16_t type_index = inst->VRegA_21c();
+  
+  // 2. 计算目标寄存器
+  // inst->VRegA_21c() 实际上包含了两个信息，位运算分离出寄存器索引
+  uint32_t vreg = inst->VRegA_21c(); 
+
+  // 3. 解析类并检查访问权限（核心操作）
+  // 这一步内部会去查 DexCache，如果没查到，就会触发 ClassLoader 去加载并链接这个类 
+  // 返回的 klass 就是我们在之前步骤里建好的 mirror::Class 指针
+  ObjPtr<mirror::Class> klass = ResolveClassAndCheckAccess(self, shadow_frame, type_index);
+  // 4. 异常处理
+  // UNLIKELY 是分支预测提示 如果类没找到 (ClassNotFoundException) 
+  // 或者没权限 (IllegalAccessError)，klass 为空，直接跳转去处理异常
+  if (UNLIKELY(klass == nullptr)) {
+    HANDLE_PENDING_EXCEPTION();
+    break;
+  }
+  // 5. 检查类是否可实例化 (比如不能 new 一个 abstract 类或 interface)
+  if (UNLIKELY(klass->IsAbstract() || klass->IsInterface())) {
+    ThrowInstantiationError(self, klass);
+    HANDLE_PENDING_EXCEPTION();
+    break;
+  }
+  // 6. 分配对象内存 
+  // 这里会调用 Heap::AllocObject，在 RegionSpace 中切出一块内存
+  // 并且会把对象头的 klass_ 指针指向刚才拿到的 klass
+  ObjPtr<mirror::Object> obj = klass->Alloc(self, Runtime::Current()->GetHeap()->GetCurrentAllocator());
+  
+  // 7. 内存分配失败处理
+  if (UNLIKELY(obj == nullptr)) {
+    HANDLE_PENDING_EXCEPTION();
+    break;
+  }
+
+  // 8. 将分配好的对象存入寄存器
+  // 此时对象已经存在，但内部的字段（如 name, age）还是默认值（null 或 0）
+  shadow_frame->SetVRegReference(vreg, obj);
+
+  // 9. 推进 PC 指针，准备执行下一条指令
+  // 下一条指令通常是 invoke-direct，用来调用 <init> 构造方法初始化字段
+  POSSIBLY_HANDLE_PENDING_EXCEPTION();
+  inst = inst->Next();
+  break;
+}
+```
+
+**2. 解析类型 (`ResolveType`)**
+
+```cpp
+// art/runtime/class_linker.cc
+ObjPtr<mirror::Class> ClassLinker::ResolveType(Thread* self, const DexFile& dex_file,
+                                               uint16_t type_idx,
+                                               Handle<mirror::DexCache> dex_cache,
+                                               Handle<mirror::ClassLoader> class_loader,
+                                               bool check_access) {
+  // 1. 去 DexCache 查缓存，如果之前解析过，直接返回 mirror::Class*
+  ObjPtr<mirror::Class> resolved_type = dex_cache->GetResolvedType(type_idx);
+  if (resolved_type != nullptr) {
+    return resolved_type;
+  }
+
+  // 2. 缓存未命中，获取类型描述符，如 "Lcom/example/User;"
+  const char* descriptor = dex_file.GetTypeDescriptor(...);
+
+  // 3. 调用 FindClass 寻找并加载类
+  ObjPtr<mirror::Class> klass = FindClass(self, descriptor, class_loader);
+  if (klass != nullptr) {
+    // 4. 将找到的类写入 DexCache 缓存，加速下次解析
+    dex_cache->SetResolvedType(type_idx, klass);
+  }
+  return klass;
+}
+```
+
+### 双亲委派
+
+当 Native 层发现需要加载类时，如果是普通的 App 类，会回调 Java 层的 `ClassLoader`
+
+**1. Native 回调 Java `loadClass`**
+
+```cpp
+// art/runtime/class_linker.cc
+mirror::Class* ClassLinker::FindClass(Thread* self, const char* descriptor,
+                                      Handle<mirror::ClassLoader> class_loader) {
+  // ... 处理基本类型和数组类型 ...
+  
+  // 如果 class_loader 不为空，说明是普通 App 类，需要调用 Java 层的 ClassLoader
+  if (class_loader != nullptr) {
+    // 省略 JNI 环境准备代码
+    // 通过 JNI 调用 Java 的 ClassLoader.loadClass(String name)
+    // 这里会触发双亲委派机制
+    return FindClassInClassLoader(self, descriptor, class_loader);
+  }
+  return nullptr;
+}
+```
+
+**2. Java 层的 `ClassLoader.loadClass`**
+
+```java
+// libcore/ojluni/src/main/java/java/lang/ClassLoader.java
+protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+    synchronized (getClassLoadingLock(name)) {
+        // 1. 检查已加载
+        Class<?> c = findLoadedClass(name);
+        if (c == null) {
+            // 2. 双亲委派
+            if (parent != null) {
+                c = parent.loadClass(name, false);
+            } else {
+                c = findBootstrapClassOrNull(name);
+            }
+            if (c == null) {
+                // 3. 父加载器未找到，自己找
+                c = findClass(name);
+            }
+        }
+        if (resolve) resolveClass(c);
+        return c;
+    }
+}
+```
+
+**3. `BaseDexClassLoader` 与 `DexPathList` 遍历**
+
+```java
+// libcore/dalvik/src/main/java/dalvik/system/BaseDexClassLoader.java
+@Override
+protected Class<?> findClass(String name) throws ClassNotFoundException {
+    // 委托给 pathList 查找
+    Class<?> clazz = pathList.findClass(name, suppressedExceptions);
+    if (clazz == null) throw new ClassNotFoundException(name);
+    return clazz;
+}
+
+// libcore/dalvik/src/main/java/dalvik/system/DexPathList.java
+public Class<?> findClass(String name, List<Throwable> suppressed) {
+    // 遍历所有 DEX 文件的 Element
+    for (Element element : dexElements) {
+        DexFile dex = element.dexFile;
+        if (dex != null) {
+            // 在 DexFile 中寻找
+            Class<?> clazz = dex.loadClassBinaryName(name, definingContext, suppressed);
+            if (clazz != null) return clazz;
+        }
+    }
+    return null;
+}
+```
+
+**4. 跨入 Native 定义类 (`defineClassNative`)**
+
+```java
+// libcore/dalvik/src/main/java/dalvik/system/DexFile.java
+private Class<?> defineClass(String name, ClassLoader loader, int cookie, ...) {
+    // 调用 native 方法
+    return defineClassNative(name, loader, cookie, this, suppressed);
+}
+
+// art/runtime/native/dalvik_system_DexFile.cc
+static jclass DexFile_defineClassNative(JNIEnv* env, jclass, jstring javaName, jobject javaLoader, jlong cookie, jobject dexFile) {
+  // 获取对应的 DexFile 对象
+  const DexFile* dex_file = ...;
+  // 进入 ClassLinker 定义流程
+  bool success = class_linker->DefineClass(env, name, dex_file, ...);
+  // ...
+}
+```
+
+### ClassLinker 的“三步走”
+
+这是最关键的底层逻辑，`DefineClass` 内部由三个核心步骤组成：分配、加载、链接
+
+#### 3.1 分配空壳：`AllocClass`
+
+```cpp
+// art/runtime/class_linker.cc
+bool ClassLinker::DefineClass(Thread* self, const char* descriptor, ...) {
+  // 1. 分配一个 mirror::Class 对象，此时它是空壳
+
+  ObjPtr<mirror::Class> klass = AllocClass(self, ...);
+  if (klass == nullptr) return false;
+
+  // 2. 填入基本元数据（名字、父类引用、ClassLoader 引用等）
+  klass->SetDexClassDefIndex(...);
+  klass->SetDescriptor(descriptor);
+  // ...
+
+  // 3. 加载成员 
+  LoadClass(self, dex_file, dex_class_def, klass, class_loader.Get());
+  // ...
+}
+```
+
+#### `LoadClass` 读取 DEX 声明
+
+```cpp
+// art/runtime/class_linker.cc
+void ClassLinker::LoadClass(Thread* self, const DexFile& dex_file,
+                            const DexFile::ClassDef& dex_class_def,
+                            Handle<mirror::Class> klass, ...) {
+  // 1. 从 DEX 中取出 class_data_item（类数据项）
+  const uint8_t* class_data = dex_file.GetClassData(dex_class_def);
+  if (class_data == nullptr) return; // 比如标记接口，没有成员
+
+  // 2. 遍历并加载静态字段和实例字段
+  ClassDataItemIterator it(dex_file, class_data);
+  while (it.HasNextStaticField()) { ... }
+  while (it.HasNextInstanceField()) { ... }
+
+  // 3. 遍历并加载 direct 方法和 virtual 方法
+  // 此时还没有生成 ArtMethod 数组，只是把信息记入 klass 的元数据中
+  while (it.HasNextDirectMethod()) {
+    LoadMethod(self, dex_file, it, klass);
+    it.Next();
+  }
+  while (it.HasNextVirtualMethod()) {
+    LoadMethod(self, dex_file, it, klass);
+    it.Next();
+  }
+}
+```
+
+#### 3.3 制造引擎：`LinkClass` 分配 `ArtMethod` 并设入口
+
+这一步将静态声明变成可执行实体
+
+```cpp
+// art/runtime/class_linker.cc
+bool ClassLinker::LinkClass(Thread* self, const char* descriptor,
+                            Handle<mirror::Class> klass, ...) {
+  // 1. 分配 ArtMethod 数组 (在 LinearAlloc 原生线性分配区)
+  // 数组的大小等于类中方法的数量
+  ArtMethod* methods = klass->GetDeclaringClass()->GetMethodsPtr();
+  if (methods == nullptr) {
+    // 计算所需大小，并一次性分配
+    size_t method_array_size = klass->NumDirectMethods() + klass->NumVirtualMethods();
+    methods = reinterpret_cast<ArtMethod*>(
+        linear_alloc->Alloc(self, method_array_size * sizeof(ArtMethod)));
+    klass->SetMethodsPtr(methods, ...);
+  }
+
+  // 2. 链接代码：为每个方法设置 entry_point
+  for (size_t i = 0; i < klass->NumDirectMethods(); i++) {
+    ArtMethod* method = klass->GetDirectMethod(i);
+    LinkCode(method, ...); // 核心：设置入口点
+  }
+  for (size_t i = 0; i < klass->NumVirtualMethods(); i++) {
+    ArtMethod* method = klass->GetVirtualMethod(i);
+    LinkCode(method, ...);
+  }
+
+  // 3. 建立 vtable (虚函数表)
+  // 根据父类的 vtable 复制并替换覆写的方法，最后把新方法追加进去
+  if (!SetupVtable(self, klass, ...)) return false;
+
+  return true;
+}
+
+// 核心：LinkCode 设置 entry_point
+void ClassLinker::LinkCode(ArtMethod* method, ...) {
+  // 如果方法不可调用（如 abstract 方法），设为抛出异常的桥
+  if (!method->IsInvokable()) {
+    method->SetEntryPointFromQuickCompiledCode(GetQuickToInterpreterBridge());
+    return;
+  }
+
+  // 检查 OAT 文件中是否有该方法的 AOT 编译代码
+  if (oat_method != nullptr && oat_method->HasCode()) {
+    // 有 AOT 代码，设置 entry_point 指向机器码
+    oat_method->LinkMethod(method, ...);
+  } else {
+    // 没有 AOT 代码，设置 entry_point 指向解释器
+    method->SetEntryPointFromQuickCompiledCode(GetQuickToInterpreterBridge());
+  }
+}
+```
+
+### 四、 实例化与构造：回到解释器分配内存并调用 `<init>`
+
+`DefineClass` 返回后，解释器拿到了 `mirror::Class*`，继续执行 `new-instance` 指令
+
+**1. 分配对象内存：`MterpNewInstance`**
+
+```cpp
+// art/runtime/interpreter/interpreter_common.cc
+bool DoNewInstance(Thread* self, ShadowFrame* shadow_frame, uint16_t type_index, ...) {
+  // 1. 获取已解析的类
+  ObjPtr<mirror::Class> klass = ...;
+  
+  // 2. 在堆中分配对象内存
+  // 底层调用 Heap::AllocObject，在 RegionSpace 中分配
+  ObjPtr<mirror::Object> obj = klass->Alloc(self, ...);
+  
+  // 3. 将对象存入寄存器
+  shadow_frame->SetVRegReference(...);
+  return true;
+}
+```
+
+**2. 写入对象头 `klass_`**
+
+```cpp
+// art/runtime/gc/heap.cc
+mirror::Object* Heap::AllocObject(Thread* self, mirror::Class* c, size_t byte_count) {
+  // 分配内存
+  Object* obj = Allocate(self, alloc_space_, byte_count);
+  if (LIKELY(obj != NULL)) {
+    // 关键：将对象头的 klass_ 指针指向该类的 mirror::Class
+    // 后续调用方法时，就是靠这个指针找回类信息
+    obj->SetClass(c);
+  }
+  return obj;
+}
+```
+
+**3. 执行 `invoke-direct`：调用 `<init>`**
+
+```cpp
+// art/runtime/interpreter/interpreter_common.cc
+bool DoInvoke(Thread* self, ShadowFrame* shadow_frame, ...) {
+  // ... 获取目标 ArtMethod（对于 invoke-direct，直接获取构造器 <init>）
+  ArtMethod* method = ...;
+  
+  //读取 ArtMethod 里的 entry_point_from_quick_compiled_code_
+  // 然后跳转执行
+  return method->Invoke(self, args, return_value);
+}
+```
