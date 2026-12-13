@@ -130,6 +130,14 @@ if (!note) {
     document.getElementById('article-reading-time').textContent = `阅读约 ${stats.minutes} 分钟`;
     document.getElementById('article-title').textContent = note.title;
     document.getElementById('article-content').innerHTML = marked.parse(normalize(note.content));
+    if (window.hljs) {
+        document.querySelectorAll('#article-content pre code').forEach(code => {
+            const language = [...code.classList].find(name => name.startsWith('language-'))?.slice(9);
+            if (language && /^(text|plaintext|txt|none)$/i.test(language)) return;
+            if (language && !hljs.getLanguage(language)) return;
+            hljs.highlightElement(code);
+        });
+    }
     document.querySelectorAll('#article-content img').forEach((image) => {
         image.loading = 'lazy';
         image.decoding = 'async';
